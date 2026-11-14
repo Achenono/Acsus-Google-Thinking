@@ -1,0 +1,18 @@
+{
+  "display_name": "Google 思考透传",
+  "loading_order": 80,
+  "requires": [],
+  "optional": [],
+  "minimum_client_version": "1.19.0",
+  "js": "dist/index.js",
+  "css": "dist/index.css",
+  "author": "AcSus",
+  "version": "0.1.0",
+  "auto_update": true,
+  "hooks": {
+    "activate": "activate",
+    "enable": "enable",
+    "disable": "disable",
+    "delete": "onDelete"
+  }
+}

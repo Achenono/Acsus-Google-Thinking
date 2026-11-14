@@ -1,0 +1,14 @@
+*
+!/dist/
+!/.gitattributes
+!/.gitignore
+!/LICENSE
+!/README.md
+!/dist/index.css
+!/dist/index.js
+!/dist/install.mjs
+!/dist/server.mjs
+!/index.mjs
+!/install-server-plugin.ps1
+!/install-server-plugin.sh
+!/manifest.json

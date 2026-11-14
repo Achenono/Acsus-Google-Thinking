@@ -1,0 +1,166 @@
+.agt-trigger.menu_button {
+    display: inline-block;
+    margin-inline-start: var(--agt-space-3);
+}
+.agt-trigger.menu_button[data-enabled="false"] {
+    opacity: 0.5;
+}
+
+.agt-root,
+.agt-trigger,
+.agt-fallback-dialog {
+    --agt-space-1: 0.125em;
+    --agt-space-2: 0.25em;
+    --agt-space-3: 0.375em;
+    --agt-space-4: 0.5em;
+    --agt-text-lg: 1em;
+    --agt-text: 0.875em;
+    --agt-text-sm: 0.8em;
+    --agt-text-xs: 0.75em;
+    --agt-control-h: 2em;
+    --agt-radius: 0.375em;
+    --agt-border: var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+    --agt-ink: var(--SmartThemeBodyColor, inherit);
+    --agt-accent: var(--SmartThemeQuoteColor, #76a8b9);
+    --agt-ready: var(--okGreen, #8bb8a1);
+    --agt-offline: var(--warning, #d6b584);
+}
+.agt-root {
+    color: var(--agt-ink);
+    font-family: inherit;
+    display: grid;
+    gap: var(--agt-space-4);
+    padding: var(--agt-space-2) 0;
+    min-inline-size: 0;
+}
+.agt-root .agt-header,
+.agt-root .agt-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--agt-space-3);
+}
+.agt-root .agt-header {
+    border-block-end: 1px solid var(--agt-border);
+    padding-block-end: var(--agt-space-3);
+}
+.agt-root .agt-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--agt-space-3);
+    min-inline-size: 0;
+}
+.agt-root .agt-title {
+    font-size: var(--agt-text-lg);
+}
+.agt-root .agt-badge {
+    font-size: var(--agt-text-sm);
+    color: var(--agt-offline);
+}
+.agt-root .agt-badge::before {
+    content: "● ";
+}
+.agt-root .agt-badge[data-state="ready"] {
+    color: var(--agt-ready);
+}
+.agt-root .agt-check.checkbox_label {
+    align-items: center;
+    min-block-size: var(--agt-control-h);
+    column-gap: var(--agt-space-3);
+    margin: 0;
+    cursor: pointer;
+}
+.agt-root .agt-check > input {
+    accent-color: var(--agt-accent);
+    margin: 0;
+}
+.agt-root .agt-label {
+    font-size: var(--agt-text);
+}
+.agt-root .agt-btn.menu_button,
+.agt-root .agt-select.text_pole,
+.agt-root .agt-input.text_pole {
+    box-sizing: border-box;
+    block-size: var(--agt-control-h);
+    font-size: var(--agt-text);
+    margin: 0;
+    padding: var(--agt-space-1) var(--agt-space-4);
+    border-radius: var(--agt-radius);
+}
+.agt-root .agt-btn.menu_button {
+    width: auto;
+    white-space: nowrap;
+}
+.agt-root .agt-select.text_pole {
+    width: auto;
+    min-inline-size: 6.5em;
+}
+.agt-root .agt-input.text_pole {
+    width: 100%;
+    min-inline-size: 0;
+}
+.agt-root .agt-guide {
+    border-block-start: 1px solid var(--agt-border);
+    padding-block-start: var(--agt-space-3);
+}
+.agt-root .agt-guide-summary {
+    font-size: var(--agt-text);
+    cursor: pointer;
+    user-select: none;
+}
+.agt-root .agt-guide-body {
+    display: grid;
+    gap: var(--agt-space-3);
+    padding-block-start: var(--agt-space-3);
+}
+.agt-root .agt-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--agt-space-3);
+}
+.agt-root .agt-copy-btn.menu_button {
+    flex: 1 1 11em;
+}
+.agt-root .agt-note {
+    font-size: var(--agt-text-sm);
+    line-height: 1.4;
+    margin: 0;
+    opacity: 0.85;
+    overflow-wrap: anywhere;
+}
+.agt-root .agt-note[hidden] {
+    display: none;
+}
+.agt-root :is(input, select, button, summary):focus-visible {
+    outline: 0.125em solid var(--agt-accent);
+    outline-offset: var(--agt-space-1);
+}
+.agt-root .agt-clipboard {
+    position: fixed;
+    inset-inline-start: -999em;
+}
+
+@media (max-width: 30em) {
+    .agt-root .agt-select.text_pole {
+        flex: 1 1 8em;
+    }
+}
+
+.agt-fallback-dialog {
+    border: 1px solid var(--SmartThemeBorderColor, #59626b);
+    border-radius: var(--agt-space-4);
+    background: var(--SmartThemeBlurTintColor, #242a31);
+    color: var(--SmartThemeBodyColor, #e3e7ea);
+    padding: var(--agt-space-4);
+    inline-size: 26em;
+    max-inline-size: calc(100% - 1em);
+}
+.agt-fallback-close.menu_button {
+    block-size: var(--agt-control-h);
+    font-size: var(--agt-text);
+    padding: var(--agt-space-1) var(--agt-space-4);
+    margin: var(--agt-space-4) 0 0;
+    width: auto;
+}
