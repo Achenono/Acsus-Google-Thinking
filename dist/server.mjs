@@ -42,31 +42,37 @@ function parseObject(text) {
 var PLUGIN_ID = "acsus-google-thinking";
 var PROTOCOL = 1;
 var PLUGIN_PATH = `/api/plugins/${PLUGIN_ID}`;
-var VERSION = true ? "0.1.0" : "0.1.0";
+var CONTROLS_HEADER = "X-AGT-Controls";
+var MAX_CONTROLS_HEADER_BYTES = 4096;
+var MAX_EXCLUSIONS = 30;
+var MAX_EXCLUSION_LENGTH = 80;
+var MAX_LOG_MODULES = 20;
+var LOG_LEVELS = ["debug", "info", "warn", "error"];
+var VERSION = true ? "0.1.1" : "0.1.1";
 function defaultSettings(development = false) {
   return {
     enabled: true,
     forceAllModels: false,
     exclusions: [],
     maxRetries: 1,
+    logRequestBody: true,
     log: { enabled: true, level: development ? "info" : "warn", modules: "*" },
     repositoryUrl: ""
   };
 }
 function normalizeControls(value) {
-  const defaults = defaultSettings();
-  if (!isObject(value)) return defaults;
-  const levels = ["debug", "info", "warn", "error"];
+  if (!isObject(value)) return defaultSettings();
   const log = isObject(value.log) ? value.log : {};
-  const level = levels.find((item) => item === log.level) ?? "warn";
+  const level = LOG_LEVELS.find((item) => item === log.level) ?? "warn";
   return {
     forceAllModels: value.forceAllModels === true,
-    exclusions: Array.isArray(value.exclusions) ? value.exclusions.filter((item) => typeof item === "string").slice(0, 30).map((item) => item.trim().toLowerCase().slice(0, 80)).filter(Boolean) : [],
+    exclusions: Array.isArray(value.exclusions) ? value.exclusions.filter((item) => typeof item === "string").slice(0, MAX_EXCLUSIONS).map((item) => item.trim().toLowerCase().slice(0, MAX_EXCLUSION_LENGTH)).filter(Boolean) : [],
     maxRetries: value.maxRetries === 0 || value.maxRetries === 2 ? value.maxRetries : 1,
+    logRequestBody: value.logRequestBody !== false,
     log: {
       enabled: log.enabled !== false,
       level,
-      modules: Array.isArray(log.modules) ? log.modules.filter((item) => typeof item === "string").slice(0, 20) : "*"
+      modules: Array.isArray(log.modules) ? log.modules.filter((item) => typeof item === "string").slice(0, MAX_LOG_MODULES) : "*"
     }
   };
 }
@@ -603,6 +609,7 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
     let upstream = null;
     attempts++;
     try {
+      if (controls.logRequestBody) console.debug("[AGT] Google request:", plan.body);
       upstream = await host.fetch(plan.url, {
         method: "POST",
         headers: plan.headers,
@@ -653,6 +660,22 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
 }
 
 // src/server/routes.ts
+var CONTROL_KEYS = /* @__PURE__ */ new Set(["forceAllModels", "exclusions", "maxRetries", "logRequestBody", "log"]);
+var LOG_KEYS = /* @__PURE__ */ new Set(["enabled", "level", "modules"]);
+function validLog(value) {
+  return isObject(value) && Object.keys(value).every((key) => LOG_KEYS.has(key)) && (value.enabled === void 0 || typeof value.enabled === "boolean") && (value.level === void 0 || LOG_LEVELS.some((level) => level === value.level)) && (value.modules === void 0 || value.modules === "*" || Array.isArray(value.modules) && value.modules.length <= MAX_LOG_MODULES && value.modules.every((item) => typeof item === "string"));
+}
+function validControls(value) {
+  return isObject(value) && Object.keys(value).every((key) => CONTROL_KEYS.has(key)) && (value.forceAllModels === void 0 || typeof value.forceAllModels === "boolean") && (value.logRequestBody === void 0 || typeof value.logRequestBody === "boolean") && (value.maxRetries === void 0 || value.maxRetries === 0 || value.maxRetries === 1 || value.maxRetries === 2) && (value.exclusions === void 0 || Array.isArray(value.exclusions) && value.exclusions.length <= MAX_EXCLUSIONS && value.exclusions.every((item) => typeof item === "string" && item.length <= MAX_EXCLUSION_LENGTH)) && (value.log === void 0 || validLog(value.log));
+}
+function requestControls(request, body) {
+  const values = request.headersDistinct[CONTROLS_HEADER.toLowerCase()];
+  if (!values) return normalizeControls(body._agt);
+  const raw = values[0];
+  const parsed = values.length === 1 && raw && Buffer.byteLength(raw) <= MAX_CONTROLS_HEADER_BYTES ? parseObject(raw) : null;
+  if (!validControls(parsed)) throw new AgtError(400, "INVALID_CONTROLS_HEADER", "\u601D\u8003\u900F\u4F20\u8BF7\u6C42\u5934\u4E2D\u7684\u8BBE\u7F6E\u65E0\u6548\u3002\u8BF7\u5237\u65B0\u9152\u9986\u540E\u91CD\u8BD5\u3002");
+  return normalizeControls(parsed);
+}
 function googleRequest(value) {
   if (!isObject(value) || typeof value.model !== "string" || !value.model || !Array.isArray(value.messages) || !value.messages.every(isObject) || !["makersuite", "vertexai"].includes(String(value.chat_completion_source))) {
     throw new AgtError(400, "INVALID_REQUEST", "\u672C\u63D2\u4EF6\u53EA\u63A5\u6536\u6709\u6548\u7684 Google \u804A\u5929\u751F\u6210\u8BF7\u6C42\u3002");
@@ -674,6 +697,7 @@ function registerRoutes(router, host, active, retryBaseMs = 1e3) {
       protocol: PROTOCOL,
       version: VERSION,
       ready: Boolean(host),
+      controlsHeader: true,
       message: host ? "\u540E\u53F0\u63D2\u4EF6\u5DF2\u5C31\u7EEA\u3002" : "\u5BBF\u4E3B\u63A5\u53E3\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u67E5\u770B\u7EC8\u7AEF\u4E2D\u7684\u63D2\u4EF6\u542F\u52A8\u63D0\u793A\u3002"
     });
   });
@@ -689,8 +713,8 @@ function registerRoutes(router, host, active, retryBaseMs = 1e3) {
     try {
       if (!host) throw new AgtError(503, "HOST_INCOMPATIBLE", "\u540E\u53F0\u63D2\u4EF6\u5C1A\u672A\u5C31\u7EEA\uFF0C\u8BF7\u91CD\u65B0\u68C0\u6D4B\u8FDE\u63A5\u72B6\u6001\u3002");
       const body = googleRequest(request.body);
+      const controls = requestControls(request, body);
       const input = { body, user: { directories: directories(request) } };
-      const controls = normalizeControls(body._agt);
       const plan = await buildUpstreamPlan(input, host, controls);
       if (!controller.signal.aborted) await generate(plan, host, controls, response, controller.signal, retryBaseMs);
     } catch (caught) {

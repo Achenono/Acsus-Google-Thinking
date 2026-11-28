@@ -7,7 +7,7 @@
   "js": "dist/index.js",
   "css": "dist/index.css",
   "author": "AcSus",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "auto_update": true,
   "hooks": {
     "activate": "activate",

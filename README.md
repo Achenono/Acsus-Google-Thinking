@@ -1,6 +1,6 @@
 # Acsus-Google-Thinking
 
-**Google 思考透传 · v0.1.0**
+**Google 思考透传 · v0.1.1**
 
 让自定义 Google 文本模型沿用酒馆的“显示思考”和“思考强度”，并为网关超时、内容拦截提供清楚的错误提示。
 
@@ -11,7 +11,7 @@
 1. 在酒馆“扩展”里选择“安装扩展”，粘贴 `https://github.com/Achenono/Acsus-Google-Thinking`。
 2. 刷新页面，在 API 连接面板 `Google Model` 标题右侧（Custom Models 编辑按钮旁）点击大脑图标按钮，打开“Google 思考透传”弹窗。
 3. 展开“后台激活命令”，复制对应的手机 Termux 或电脑 PowerShell 命令，到**启动这份酒馆的终端**运行。先进入 SillyTavern 根目录。
-4. 重启酒馆，在弹窗点击“检测”，看到“已连接 0.1.0”即可。
+4. 重启酒馆，在弹窗点击“检测”，看到“已连接 0.1.1”即可。
 
 朋友安装的是已构建的运行文件，无需为本插件执行 `npm install` 或 `npm run build`。激活程序使用酒馆已经安装的 YAML 依赖；服务端使用酒馆自己的 Google 转换和鉴权函数。
 
@@ -49,12 +49,13 @@ sh './public/scripts/extensions/third-party/Acsus-Google-Thinking/install-server
 模型名仍在 Custom Models（自定义模型）填写，连接源选择 Google AI Studio 或 Vertex AI。显示思考和强度继续使用酒馆原生设置，点击 `Google Model` 右侧的大脑图标按钮即可打开极简设置弹窗：
 
 - **启用思考透传**：默认勾选；取消勾选后恢复走酒馆原生发送。
+- **终端打印发送内容（世界书/提示词）** 默认勾选。在启动酒馆的终端查看 AGT 转发给 Google 的正文。取消后 AGT 停止打印这些正文，设置按酒馆用户保存。
 - **默认支持范围**：自动匹配 `gemini-2.5-flash/pro` 系列与 `gemini-3` 至未来更高代际的任意后缀（如 `gemini-4-carbon`、`gemini-4-argon`、`gemini-4-hydrogen` 等），并自动跳过图像、TTS（语音合成）、嵌入、`gemma` 等非文本思考型号。实际模型可用性取决于 Google 或所用代理。
 - **超时自动重试**：默认最多重试 1 次，可选 0、1、2 次。只处理首个事件发出前的 502、503、504、524 和规定的连接重置；等待间隔为 1 秒、2 秒。重试就是重新提交上游请求。
 
 设置按当前酒馆用户保存。关闭扩展、刷新页面或其他包装层后加载时，AGT 会安全管理自己的 `fetch` 包装。与 Acsus-Google-Prefill 同时使用时，Prefill 保持外层，续写前缀只处理一次。
 
-AGT 可以独立运行；Acsus-Google-Prefill（助手回复预填充）是可选扩展。当前本地 Prefill 只处理 `gemini-3.8-flash` 系列，Gemini 4 的思考透传与签名回放无需它。本地 HTTP 酒馆的请求改道使用普通字符串上传，兼容电脑与安卓 Chromium 浏览器。
+AGT 可以独立运行；Acsus-Google-Prefill（助手回复预填充）是可选扩展。当前本地 Prefill 只处理 `gemini-3.8-flash` 系列，Gemini 4 的思考透传与签名回放无需它。本地 HTTP 酒馆的请求改道使用普通字符串上传，兼容电脑与安卓 Chromium 浏览器。前后台都支持后，常规酒馆发送通过请求头传递控件设置并复用原正文，旧后台仍可读取正文内的设置。
 
 ## 思考档位和错误提示
 

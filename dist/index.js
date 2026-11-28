@@ -21,30 +21,36 @@ var PLUGIN_ID = "acsus-google-thinking";
 var PROTOCOL = 1;
 var GENERATE_PATH = "/api/backends/chat-completions/generate";
 var PLUGIN_PATH = `/api/plugins/${PLUGIN_ID}`;
+var CONTROLS_HEADER = "X-AGT-Controls";
+var MAX_CONTROLS_HEADER_BYTES = 4096;
+var MAX_EXCLUSIONS = 30;
+var MAX_EXCLUSION_LENGTH = 80;
+var MAX_LOG_MODULES = 20;
+var LOG_LEVELS = ["debug", "info", "warn", "error"];
 function defaultSettings(development = false) {
   return {
     enabled: true,
     forceAllModels: false,
     exclusions: [],
     maxRetries: 1,
+    logRequestBody: true,
     log: { enabled: true, level: development ? "info" : "warn", modules: "*" },
     repositoryUrl: ""
   };
 }
 function normalizeControls(value) {
-  const defaults = defaultSettings();
-  if (!isObject(value)) return defaults;
-  const levels = ["debug", "info", "warn", "error"];
+  if (!isObject(value)) return defaultSettings();
   const log = isObject(value.log) ? value.log : {};
-  const level = levels.find((item) => item === log.level) ?? "warn";
+  const level = LOG_LEVELS.find((item) => item === log.level) ?? "warn";
   return {
     forceAllModels: value.forceAllModels === true,
-    exclusions: Array.isArray(value.exclusions) ? value.exclusions.filter((item) => typeof item === "string").slice(0, 30).map((item) => item.trim().toLowerCase().slice(0, 80)).filter(Boolean) : [],
+    exclusions: Array.isArray(value.exclusions) ? value.exclusions.filter((item) => typeof item === "string").slice(0, MAX_EXCLUSIONS).map((item) => item.trim().toLowerCase().slice(0, MAX_EXCLUSION_LENGTH)).filter(Boolean) : [],
     maxRetries: value.maxRetries === 0 || value.maxRetries === 2 ? value.maxRetries : 1,
+    logRequestBody: value.logRequestBody !== false,
     log: {
       enabled: log.enabled !== false,
       level,
-      modules: Array.isArray(log.modules) ? log.modules.filter((item) => typeof item === "string").slice(0, 20) : "*"
+      modules: Array.isArray(log.modules) ? log.modules.filter((item) => typeof item === "string").slice(0, MAX_LOG_MODULES) : "*"
     }
   };
 }
@@ -86,43 +92,176 @@ function acceptsModel(model, controls) {
   return controls.forceAllModels || TEXT_REASONING.test(model);
 }
 
-// src/frontend/fetch-adapter.ts
-function createThinkingFetch(fetch, origin, settings, health, enabled = () => true, missingRoute) {
-  return async (input, init) => {
-    if (!enabled()) return fetch(input, init);
-    const config = settings();
-    if (!config.enabled) return fetch(input, init);
-    let request;
-    let payload;
-    let url;
-    try {
-      url = new URL(input instanceof Request ? input.url : String(input), origin);
-      const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-      if (url.origin !== origin || url.pathname !== GENERATE_PATH || method.toUpperCase() !== "POST") return fetch(input, init);
-      request = input instanceof Request ? new Request(input.clone(), init) : new Request(url, init);
-      const parsed = parseObject(await request.clone().text());
-      if (!parsed || !["makersuite", "vertexai"].includes(String(parsed.chat_completion_source)) || typeof parsed.model !== "string" || !acceptsModel(parsed.model, config)) return fetch(input, init);
-      payload = parsed;
-    } catch {
-      return fetch(input, init);
+// src/frontend/fetch-dispatch.ts
+function compileDispatcher() {
+  const externref = 111;
+  const ascii = (name) => [name.length, ...Array.from(name, (character) => character.charCodeAt(0))];
+  const section = (id, data) => [id, data.length, ...data];
+  const body = [
+    1,
+    1,
+    externref,
+    // One local for the result of intercept().
+    32,
+    0,
+    32,
+    1,
+    16,
+    0,
+    // call intercept(input, init)
+    34,
+    2,
+    209,
+    // Save result; test ref.is_null.
+    4,
+    64,
+    // if (result === null)
+    32,
+    0,
+    32,
+    1,
+    18,
+    1,
+    // return_call original(input, init)
+    11,
+    32,
+    2,
+    11
+    // end if; return result.
+  ];
+  const code = Uint8Array.of(
+    0,
+    97,
+    115,
+    109,
+    1,
+    0,
+    0,
+    0,
+    ...section(1, [1, 96, 2, externref, externref, 1, externref]),
+    ...section(2, [2, ...ascii("host"), ...ascii("intercept"), 0, 0, ...ascii("host"), ...ascii("original"), 0, 0]),
+    ...section(3, [1, 0]),
+    ...section(7, [1, ...ascii("dispatch"), 0, 2]),
+    ...section(10, [1, body.length, ...body])
+  );
+  try {
+    return new WebAssembly.Module(code);
+  } catch {
+    return null;
+  }
+}
+function dispatcherFactory() {
+  let module;
+  return (intercept, original) => {
+    if (module === void 0) module = compileDispatcher();
+    if (module) {
+      try {
+        return new WebAssembly.Instance(module, { host: { intercept, original } }).exports.dispatch;
+      } catch {
+      }
     }
-    if (!await health()) return fetch(input, init);
+    return (input, init) => intercept(input, init) ?? original(input, init);
+  };
+}
+var createFetchDispatch = dispatcherFactory();
+
+// src/frontend/fetch-adapter.ts
+var HOST_METADATA_LIMIT = 8192;
+function generationUrl(input, init, origin) {
+  try {
+    const request = input instanceof Request ? input : null;
+    const method = init?.method ?? request?.method;
+    if (method?.toUpperCase() !== "POST") return null;
+    const url = new URL(request?.url ?? String(input), origin);
+    return url.origin === origin && url.pathname === GENERATE_PATH && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+function hostStringRequest(input, init, context) {
+  if (!context || input instanceof Request || typeof init?.body !== "string") return null;
+  try {
+    const body = init.body;
+    if (Object.getPrototypeOf(init) !== Object.prototype || !body.endsWith("}") || !/^\{"type":"[a-z_]+","messages":\[/.test(body.slice(0, 64))) return null;
+    const host = context();
+    const source = host?.chatCompletionSettings?.chat_completion_source;
+    if (source !== "makersuite" && source !== "vertexai") return null;
+    const model = host?.getChatCompletionModel?.();
+    if (typeof model !== "string" || !model) return null;
+    const suffix = body.slice(-HOST_METADATA_LIMIT);
+    const boundary = suffix.lastIndexOf('],"model":');
+    if (boundary < 0) return null;
+    const metadata = parseObject(`{${suffix.slice(boundary + 2)}`);
+    if (metadata?.model !== model || metadata.chat_completion_source !== source) return null;
+    if (Object.keys(init).length !== Object.getOwnPropertyNames(init).length) return null;
+    const headers = new Headers(init.headers);
+    if (!/^application\/json(?:\s*;|$)/i.test(headers.get("Content-Type") ?? "")) return null;
+    return { model, init: { ...init, body, headers } };
+  } catch {
+    return null;
+  }
+}
+async function readGeneration(input, init, url) {
+  try {
+    const request = input instanceof Request ? new Request(input.clone(), init) : new Request(url, init);
+    const payload = parseObject(await request.clone().text());
+    if (typeof payload?.model !== "string" || !["makersuite", "vertexai"].includes(String(payload.chat_completion_source))) return null;
+    return { request, payload, model: payload.model };
+  } catch {
+    return null;
+  }
+}
+function encodeControlsHeader(controls) {
+  const json = JSON.stringify(controls);
+  if (json.length > MAX_CONTROLS_HEADER_BYTES) return null;
+  const ascii = json.replace(/[^\x20-\x7e]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return ascii.length <= MAX_CONTROLS_HEADER_BYTES ? ascii : null;
+}
+function createThinkingFetch(originalFetch, origin, settings, health, enabled = () => true, missingRoute, context) {
+  return createFetchDispatch((input, init) => {
+    if (!enabled()) return null;
+    const url = generationUrl(input, init, origin);
+    if (!url) return null;
+    const config = settings();
+    if (!config.enabled) return null;
+    return redirectGeneration(input, init, url, config);
+  }, originalFetch);
+  async function redirectGeneration(input, init, url, config) {
+    const native = hostStringRequest(input, init, context);
+    const decoded = native ? null : await readGeneration(input, init, url);
+    const model = native?.model ?? decoded?.model;
+    if (model === void 0 || !acceptsModel(model, config)) return originalFetch(input, init);
+    const backend = await health();
+    if (!backend.ready || !enabled()) return originalFetch(input, init);
     const latest = settings();
-    if (!enabled() || !latest.enabled || !acceptsModel(String(payload.model), latest)) return fetch(input, init);
-    request.signal.throwIfAborted();
-    url.pathname = `${PLUGIN_PATH}/generate`;
-    const redirected = new Request(url, request);
-    const updated = new Request(redirected, { body: JSON.stringify({ ...payload, _agt: normalizeControls(latest) }) });
-    const response = await fetch(updated);
+    if (!latest.enabled || !acceptsModel(model, latest)) return originalFetch(input, init);
+    const header = native && backend.controlsHeader ? encodeControlsHeader(normalizeControls(latest)) : null;
+    let response;
+    if (native && header !== null) {
+      native.init.signal?.throwIfAborted();
+      native.init.headers.set(CONTROLS_HEADER, header);
+      url.pathname = `${PLUGIN_PATH}/generate`;
+      response = await originalFetch(url, native.init);
+    } else {
+      const generation = decoded ?? await readGeneration(input, init, url);
+      const legacySettings = decoded ? latest : settings();
+      if (!generation || !enabled() || !legacySettings.enabled || !acceptsModel(generation.model, legacySettings)) return originalFetch(input, init);
+      generation.request.signal.throwIfAborted();
+      url.pathname = `${PLUGIN_PATH}/generate`;
+      const redirected = new Request(url, generation.request);
+      const updated = new Request(redirected, { body: JSON.stringify({ ...generation.payload, _agt: normalizeControls(legacySettings) }) });
+      updated.headers.delete(CONTROLS_HEADER);
+      response = await originalFetch(updated);
+    }
     if (response.status === 404 && !response.headers.has("X-AGT-Server")) {
       await response.body?.cancel();
       missingRoute?.();
-      return fetch(input, init);
+      return originalFetch(input, init);
     }
     return response;
-  };
+  }
 }
-function createFetchController(target, settings, health, missingRoute) {
+function createFetchController(target, settings, health, missingRoute, context) {
   let enabled = false;
   let original = null;
   let wrapper = null;
@@ -132,14 +271,14 @@ function createFetchController(target, settings, health, missingRoute) {
       enabled = true;
       if (wrapper) return;
       original = target.fetch;
-      const fetch = original;
       wrapper = createThinkingFetch(
-        (i, options) => fetch.call(target, i, options),
+        original.bind(target),
         target.location.origin,
         settings,
         health,
         () => enabled,
-        missingRoute
+        missingRoute,
+        context
       );
       target.fetch = wrapper;
     },
@@ -202,7 +341,12 @@ function createHealthChecker(fetch, origin, changed, timeoutMs = 3e3) {
           });
           const data = await response.json();
           if (response.ok && isObject(data) && data.id === PLUGIN_ID && data.protocol === PROTOCOL && data.ready === true && typeof data.version === "string") {
-            return publish({ ready: true, version: data.version, message: "\u540E\u53F0\u63D2\u4EF6\u5DF2\u8FDE\u63A5\u3002" });
+            return publish({
+              ready: true,
+              controlsHeader: data.controlsHeader === true,
+              version: data.version,
+              message: "\u540E\u53F0\u63D2\u4EF6\u5DF2\u8FDE\u63A5\u3002"
+            });
           }
           return publish({ ready: false, version: "", message: "\u540E\u53F0\u63D2\u4EF6\u672A\u6FC0\u6D3B\u6216\u7248\u672C\u4E0D\u517C\u5BB9\uFF0C\u5F53\u524D\u7EE7\u7EED\u4F7F\u7528\u9152\u9986\u539F\u751F\u53D1\u9001\u3002" });
         } catch {
@@ -329,6 +473,10 @@ var POPUP_TEMPLATE = `
   <input type="checkbox" data-agt="enabled">
   <span class="agt-label">\u542F\u7528\u601D\u8003\u900F\u4F20</span>
 </label>
+<label class="checkbox_label agt-check">
+  <input type="checkbox" data-agt="log-request-body">
+  <span class="agt-label">\u7EC8\u7AEF\u6253\u5370\u53D1\u9001\u5185\u5BB9\uFF08\u4E16\u754C\u4E66/\u63D0\u793A\u8BCD\uFF09</span>
+</label>
 <label class="agt-row">
   <span class="agt-label">\u8D85\u65F6\u81EA\u52A8\u91CD\u8BD5</span>
   <select class="text_pole agt-select" data-agt="retries">
@@ -367,6 +515,7 @@ function buildPopupDom(settings, initialHealth, changed, recheck) {
   root.className = "agt-root";
   root.innerHTML = POPUP_TEMPLATE;
   const enabled = element(root, "enabled");
+  const logRequestBody = element(root, "log-request-body");
   const retries = element(root, "retries");
   const repository = element(root, "repository");
   const guide = element(root, "guide");
@@ -376,6 +525,7 @@ function buildPopupDom(settings, initialHealth, changed, recheck) {
   const lifetime = new AbortController();
   const { signal } = lifetime;
   enabled.checked = settings.enabled;
+  logRequestBody.checked = settings.logRequestBody;
   retries.value = String(settings.maxRetries);
   repository.value = settings.repositoryUrl;
   guide.querySelector("summary")?.addEventListener("click", () => {
@@ -383,6 +533,7 @@ function buildPopupDom(settings, initialHealth, changed, recheck) {
   }, { signal });
   const syncSettings = () => {
     settings.enabled = enabled.checked;
+    settings.logRequestBody = logRequestBody.checked;
     settings.maxRetries = retries.value === "0" ? 0 : retries.value === "2" ? 2 : 1;
     settings.repositoryUrl = repository.value;
     changed();
@@ -588,7 +739,7 @@ function createApp() {
     popup?.updateHealth(value);
   });
   const config = () => settings ?? normalizeSettings(null, false);
-  const controller = createFetchController(window, config, async () => (await health.check()).ready, () => health.invalidate());
+  const controller = createFetchController(window, config, () => health.check(), () => health.invalidate(), () => context);
   const save = () => {
     if (!context || !settings) return;
     context.extensionSettings[PLUGIN_ID] = settings;
