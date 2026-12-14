@@ -47,14 +47,19 @@ var MAX_CONTROLS_HEADER_BYTES = 4096;
 var MAX_EXCLUSIONS = 30;
 var MAX_EXCLUSION_LENGTH = 80;
 var MAX_LOG_MODULES = 20;
+var DEFAULT_SIGNATURE_REPLAY_DEPTH = 1;
+function validReplayDepth(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= -1;
+}
 var LOG_LEVELS = ["debug", "info", "warn", "error"];
-var VERSION = true ? "0.1.1" : "0.1.1";
+var VERSION = true ? "0.1.2" : "0.1.2";
 function defaultSettings(development = false) {
   return {
     enabled: true,
     forceAllModels: false,
     exclusions: [],
     maxRetries: 1,
+    signatureReplayDepth: DEFAULT_SIGNATURE_REPLAY_DEPTH,
     logRequestBody: true,
     log: { enabled: true, level: development ? "info" : "warn", modules: "*" },
     repositoryUrl: ""
@@ -68,6 +73,7 @@ function normalizeControls(value) {
     forceAllModels: value.forceAllModels === true,
     exclusions: Array.isArray(value.exclusions) ? value.exclusions.filter((item) => typeof item === "string").slice(0, MAX_EXCLUSIONS).map((item) => item.trim().toLowerCase().slice(0, MAX_EXCLUSION_LENGTH)).filter(Boolean) : [],
     maxRetries: value.maxRetries === 0 || value.maxRetries === 2 ? value.maxRetries : 1,
+    signatureReplayDepth: validReplayDepth(value.signatureReplayDepth) ? value.signatureReplayDepth : DEFAULT_SIGNATURE_REPLAY_DEPTH,
     logRequestBody: value.logRequestBody !== false,
     log: {
       enabled: log.enabled !== false,
@@ -258,27 +264,75 @@ function buildTools(request) {
 }
 
 // src/server/signatures.ts
-function applyThoughtSignatures(parts, message, enabled) {
+function applyThoughtSignatures(parts, message, requireToolSignature) {
   for (const part of parts) {
+    if (part.functionCall) {
+      if (requireToolSignature && !part.thoughtSignature) part.thoughtSignature = "skip_thought_signature_validator";
+      continue;
+    }
     if (typeof part.text === "string") {
-      if (enabled && typeof message.signature === "string" && message.signature) part.thoughtSignature = message.signature;
+      if (typeof message.signature === "string" && message.signature) part.thoughtSignature = message.signature;
       else delete part.thoughtSignature;
     }
-    if (part.functionCall && !part.thoughtSignature) part.thoughtSignature = "skip_thought_signature_validator";
+  }
+}
+function removeEmptyText(parts) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (isObject(part) && part.text === "" && Object.keys(part).every((key) => key === "text" || key === "thoughtSignature")) {
+      parts.splice(i, 1);
+    }
+  }
+}
+function limitSignatureReplay(contents, depth = DEFAULT_SIGNATURE_REPLAY_DEPTH, observeFloor) {
+  let remaining = depth;
+  for (let index = contents.length - 1; index >= 0; index--) {
+    const content = contents[index];
+    if (!Array.isArray(content.parts)) continue;
+    const signatures = /* @__PURE__ */ new Set();
+    let hasEmptyText = false;
+    for (const part of content.parts) {
+      if (!isObject(part) || part.functionCall || typeof part.text !== "string") continue;
+      if (part.text === "") {
+        if (content.role === "model" || Object.hasOwn(part, "thoughtSignature")) hasEmptyText = true;
+        continue;
+      }
+      if (typeof part.thoughtSignature !== "string" || !part.thoughtSignature) continue;
+      if (content.role === "model") signatures.add(part.thoughtSignature);
+      if (remaining === 0 || content.role !== "model" && depth !== -1) delete part.thoughtSignature;
+    }
+    if (hasEmptyText) removeEmptyText(content.parts);
+    if (!content.parts.length) contents.splice(index, 1);
+    if (!signatures.size) continue;
+    observeFloor?.(signatures, remaining !== 0);
+    if (remaining > 0) remaining--;
   }
 }
 function stripThoughtSignatures(body) {
   let changed = false;
-  const contents = Array.isArray(body.contents) ? [...body.contents] : [];
-  if (isObject(body.systemInstruction)) contents.push(body.systemInstruction);
-  for (const content of contents) {
+  const contents = Array.isArray(body.contents) ? body.contents : [];
+  for (let index = contents.length - 1; index >= 0; index--) {
+    const content = contents[index];
     if (!isObject(content) || !Array.isArray(content.parts)) continue;
-    for (const part of content.parts) {
-      if (!isObject(part) || !Object.hasOwn(part, "thoughtSignature")) continue;
-      delete part.thoughtSignature;
-      changed = true;
-    }
+    if (!stripParts(content.parts)) continue;
+    changed = true;
+    if (!content.parts.length) contents.splice(index, 1);
   }
+  const system = body.systemInstruction;
+  if (isObject(system) && Array.isArray(system.parts) && stripParts(system.parts)) {
+    changed = true;
+    if (!system.parts.length) delete body.systemInstruction;
+  }
+  return changed;
+}
+function stripParts(parts) {
+  let changed = false;
+  for (const part of parts) {
+    if (!isObject(part) || !Object.hasOwn(part, "thoughtSignature")) continue;
+    delete part.thoughtSignature;
+    changed = true;
+  }
+  if (changed) removeEmptyText(parts);
   return changed;
 }
 
@@ -315,14 +369,14 @@ function originalSegments(message, sources, request, host, names) {
   });
 }
 function appendParts(target, incoming) {
-  const separate = target.length > 0;
+  const separate = target.some((existing) => typeof existing.text === "string" && existing.text !== "");
   for (const part of incoming) {
-    if (separate && part.text && target.some((existing) => typeof existing.text === "string")) target.push({ text: "\n\n" });
+    if (separate && part.text) target.push({ text: "\n\n" });
     target.push(part);
   }
 }
 function replayGoogleHistory(prompt, request, host, names, sources) {
-  const enabled = Boolean(host.getConfigValue("gemini.thoughtSignatures", true, "boolean"));
+  const native25 = /^gemini-2\.5-/i.test(request.model);
   const groups = [];
   for (const message of request.messages) {
     if (groups.at(-1)?.[0]?.role === message.role) groups.at(-1).push(message);
@@ -333,6 +387,7 @@ function replayGoogleHistory(prompt, request, host, names, sources) {
     const content = prompt.contents[index];
     if (content.role !== group[0]?.role) throw new AgtError(502, "HOST_HISTORY", "\u5BBF\u4E3B\u5386\u53F2\u89D2\u8272\u4E0D\u5339\u914D\uFF0C\u5DF2\u505C\u6B62\u7B7E\u540D\u56DE\u653E\u3002");
     if (content.role !== "model") return;
+    if (native25 && !group.some((message) => sources.get(message)?.some((source) => source.signature))) return;
     const parts = [];
     for (const message of group) {
       for (const original of originalSegments(message, sources, request, host, names)) {
@@ -342,7 +397,7 @@ function replayGoogleHistory(prompt, request, host, names, sources) {
         if (!Array.isArray(converted) || !converted.every(isObject)) {
           throw new AgtError(502, "HOST_PARTS", "\u5BBF\u4E3B\u5386\u53F2\u5206\u6BB5\u683C\u5F0F\u4E0D\u517C\u5BB9\uFF0C\u5DF2\u505C\u6B62\u7B7E\u540D\u56DE\u653E\u3002");
         }
-        applyThoughtSignatures(converted, segment, enabled);
+        applyThoughtSignatures(converted, segment, !native25);
         appendParts(parts, converted);
       }
     }
@@ -351,18 +406,22 @@ function replayGoogleHistory(prompt, request, host, names, sources) {
 }
 
 // src/server/google-body.ts
-function buildGoogleBody(input, host, controls) {
+function buildGoogleBody(input, host, controls, observeFloor) {
   const request = structuredClone(input.body);
   delete request._agt;
   const wrapper = { ...input, body: request };
   const names = host.getPromptNames(wrapper);
-  const replay = acceptsModel(request.model, controls) && !/^gemini-2\.5-/i.test(request.model);
-  const sources = preprocessGoogleHistory(request, host, names, replay);
+  const supported = acceptsModel(request.model, controls);
+  const sources = preprocessGoogleHistory(request, host, names, supported);
   const schema = isObject(request.json_schema) ? request.json_schema : {};
   if (schema.value) schema.value = host.flattenSchema(schema.value, request.chat_completion_source);
   const system = Boolean(request.use_sysprompt) && !/gemma-3/.test(request.model);
   const prompt = host.convertGooglePrompt(request.messages, request.model, system, names);
-  if (replay) replayGoogleHistory(prompt, request, host, names, sources);
+  if (supported) {
+    replayGoogleHistory(prompt, request, host, names, sources);
+    const enabled = host.getConfigValue("gemini.thoughtSignatures", true, "boolean");
+    limitSignatureReplay(prompt.contents, enabled ? controls.signatureReplayDepth : 0, observeFloor);
+  }
   const generation = {
     stopSequences: request.stop,
     candidateCount: 1,
@@ -378,7 +437,7 @@ function buildGoogleBody(input, host, controls) {
   if (/gemini-3\.[67]-flash|gemini-3\.5-flash-lite/.test(request.model)) {
     for (const key of ["temperature", "topP", "topK", "candidateCount"]) delete generation[key];
   }
-  if (acceptsModel(request.model, controls)) {
+  if (supported) {
     generation.thinkingConfig = createThinkingConfig(
       request.model,
       request.reasoning_effort,
@@ -435,12 +494,12 @@ async function vertexEndpoint(request, host, model, action, stream) {
     headers: { Authorization: auth.authHeader }
   };
 }
-async function buildUpstreamPlan(request, host, controls) {
+async function buildUpstreamPlan(request, host, controls, observeFloor) {
   const input = request.body;
   const stream = Boolean(input.stream);
   const action = stream ? "streamGenerateContent" : "generateContent";
   const model = encodeURIComponent(input.model);
-  const body = buildGoogleBody(request, host, controls);
+  const body = buildGoogleBody(request, host, controls, observeFloor);
   let endpoint;
   if (input.chat_completion_source === "vertexai") {
     endpoint = await vertexEndpoint(request, host, model, action, stream);
@@ -458,6 +517,34 @@ import { setTimeout as delay } from "node:timers/promises";
 
 // src/server/transfer.ts
 import { once } from "node:events";
+
+// src/server/response-usage.ts
+import { createHash } from "node:crypto";
+var MAX_FINGERPRINTS = 128;
+function signatureFingerprint(signature) {
+  return createHash("sha256").update(signature, "utf8").digest("hex");
+}
+function count(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+function collectResponseUsage(data, usage) {
+  for (const metadata of [data.usage_metadata, data.usageMetadata]) {
+    if (!isObject(metadata)) continue;
+    usage.promptTokenCount = count(metadata.promptTokenCount) ?? count(metadata.prompt_token_count) ?? usage.promptTokenCount;
+    usage.thoughtsTokenCount = count(metadata.thoughtsTokenCount) ?? count(metadata.thoughts_token_count) ?? usage.thoughtsTokenCount;
+  }
+  if (!Array.isArray(data.candidates) || usage.fingerprints.size >= MAX_FINGERPRINTS) return;
+  for (const candidate of data.candidates) {
+    if (!isObject(candidate) || !isObject(candidate.content) || !Array.isArray(candidate.content.parts)) continue;
+    for (const part of candidate.content.parts) {
+      if (!isObject(part)) continue;
+      const signature = part.thoughtSignature ?? part.thought_signature;
+      if (typeof signature !== "string" || !signature.trim() || signature === "skip_thought_signature_validator") continue;
+      usage.fingerprints.add(signatureFingerprint(signature));
+      if (usage.fingerprints.size >= MAX_FINGERPRINTS) return;
+    }
+  }
+}
 
 // src/server/sse.ts
 async function* splitSseFrames(body) {
@@ -487,13 +574,17 @@ function inspectGoogleEvent(frame, state) {
   }
   const data = parseObject(raw);
   if (!data) throw new AgtError(502, "BAD_STREAM", "\u4E0A\u6E38\u8FD4\u56DE\u4E86\u65E0\u6CD5\u89E3\u6790\u7684\u6D41\u5F0F\u6570\u636E\u683C\u5F0F\u3002");
+  return inspectGooglePayload(data, state, raw);
+}
+function inspectGooglePayload(data, state, raw) {
   if (data.error) {
-    const source = upstreamError(502, raw);
+    const source = upstreamError(502, raw ?? JSON.stringify(data));
     throw new AgtError(source.status, source.code, source.message);
   }
   if (isObject(data.promptFeedback) && data.promptFeedback.blockReason) {
     throw new AgtError(422, "PROMPT_BLOCKED", "Google \u62E6\u622A\u4E86\u8F93\u5165\u5185\u5BB9\uFF08promptFeedback.blockReason\uFF09\uFF0C\u6CA1\u6709\u81EA\u52A8\u91CD\u8BD5\u3002");
   }
+  collectResponseUsage(data, state.usage);
   if (!Array.isArray(data.candidates)) return state.sawCandidate;
   if (!data.candidates.length) return state.sawCandidate;
   const first = data.candidates[0];
@@ -519,7 +610,12 @@ function finishGoogleStream(state) {
 
 // src/server/stream-state.ts
 function createStreamState() {
-  return { sawCandidate: false, usable: false, terminal: false };
+  return {
+    sawCandidate: false,
+    usable: false,
+    terminal: false,
+    usage: { promptTokenCount: null, thoughtsTokenCount: null, fingerprints: /* @__PURE__ */ new Set() }
+  };
 }
 
 // src/server/transfer.ts
@@ -562,21 +658,21 @@ async function transferStream(upstream, response, signal) {
   signal.throwIfAborted();
   finishGoogleStream(state);
   response.end();
+  return state.usage;
 }
 async function transferJson(upstream, response) {
   const raw = await readLimitedText(upstream.body);
   const data = parseObject(raw);
   if (!data) throw new AgtError(502, "BAD_JSON", "\u4E0A\u6E38\u8FD4\u56DE\u4E86\u65E0\u6CD5\u89E3\u6790\u7684 JSON\uFF0C\u5DF2\u963B\u6B62\u9519\u8BEF\u9875\u9762\u8FDB\u5165\u804A\u5929\u3002");
   const state = createStreamState();
-  inspectGoogleEvent(`data: ${JSON.stringify(data)}
-
-`, state);
+  inspectGooglePayload(data, state);
   if (!state.usable) throw new AgtError(422, "EMPTY_RESPONSE", "Google \u6CA1\u6709\u8FD4\u56DE\u56DE\u590D\u6B63\u6587\u6216\u5DE5\u5177\u8C03\u7528\u3002");
   const first = Array.isArray(data.candidates) ? data.candidates[0] : null;
   const content = isObject(first) ? first.content ?? first.output : null;
   const parts = isObject(content) && Array.isArray(content.parts) ? content.parts : [];
   const text = parts.filter(isObject).filter((part) => !part.thought).map((part) => typeof part.text === "string" ? part.text : "").join("\n\n");
   response.status(200).json({ choices: [{ message: { content: text } }], responseContent: content });
+  return state.usage;
 }
 
 // src/server/generate.ts
@@ -622,10 +718,9 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
       signal.throwIfAborted();
       if (upstream.status !== 200) throw upstreamError(upstream.status, await readLimitedText(upstream.body, 65536));
       response.setHeader("X-AGT-Attempts", String(attempts));
-      if (plan.stream) await transferStream(upstream, response, signal);
-      else await transferJson(upstream, response);
+      const usage = plan.stream ? await transferStream(upstream, response, signal) : await transferJson(upstream, response);
       logger.info("\u751F\u6210\u8F6C\u53D1\u5B8C\u6210\u3002", { attempts, retries, downgrades, signatureFallbacks });
-      return;
+      return { usage, stripped: signatureFallbacks > 0 };
     } catch (caught) {
       if (signal.aborted || response.destroyed) return;
       const error = caught instanceof AgtError ? caught : new AgtError(502, "UPSTREAM_CONNECTION", "\u4E0A\u6E38\u8FDE\u63A5\u4E2D\u65AD\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u6216\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5\u3002", isConnectionReset(caught));
@@ -659,14 +754,86 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
   }
 }
 
+// src/server/signature-stats.ts
+function cache(map, key, value, limit) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > limit) map.delete(map.keys().next().value);
+}
+function emptyStats() {
+  return {
+    sentCount: 0,
+    skippedCount: 0,
+    sentThoughtTokens: 0,
+    savedThoughtTokens: 0,
+    sentUnknown: false,
+    skippedUnknown: false,
+    promptTokenCount: null,
+    thoughtsTokenCount: null
+  };
+}
+function withoutReplay(stats) {
+  return {
+    ...emptyStats(),
+    skippedCount: stats.sentCount + stats.skippedCount,
+    savedThoughtTokens: stats.sentThoughtTokens + stats.savedThoughtTokens,
+    skippedUnknown: stats.sentUnknown || stats.skippedUnknown
+  };
+}
+function createSignatureStats(maxRecords = 512, maxUsers = 32) {
+  const users = /* @__PURE__ */ new Map();
+  function begin(root) {
+    const stats = emptyStats();
+    const records = root ? users.get(root)?.records : void 0;
+    const accessed = /* @__PURE__ */ new Set();
+    const observeFloor = (signatures, sent) => {
+      if (sent) stats.sentCount++;
+      else stats.skippedCount++;
+      const measured = /* @__PURE__ */ new Set();
+      for (const signature of signatures) {
+        const key = signatureFingerprint(signature);
+        const record = records?.get(key);
+        if (!records || !record) {
+          if (sent) stats.sentUnknown = true;
+          else stats.skippedUnknown = true;
+          continue;
+        }
+        accessed.add(key);
+        measured.add(record);
+      }
+      for (const record of measured) {
+        if (sent) stats.sentThoughtTokens += record.tokens;
+        else stats.savedThoughtTokens += record.tokens;
+      }
+    };
+    function complete(usage, stripped) {
+      if (!root) return;
+      const { promptTokenCount, thoughtsTokenCount, fingerprints } = usage;
+      const latest = { ...stripped ? withoutReplay(stats) : stats, promptTokenCount, thoughtsTokenCount };
+      const current = users.get(root)?.records ?? /* @__PURE__ */ new Map();
+      for (const key of [...accessed].reverse()) {
+        const hit = current.get(key);
+        if (hit) cache(current, key, hit, maxRecords);
+      }
+      if (thoughtsTokenCount !== null) {
+        const record = { tokens: thoughtsTokenCount };
+        for (const key of fingerprints) cache(current, key, record, maxRecords);
+      }
+      cache(users, root, { records: current, latest }, maxUsers);
+    }
+    return { observeFloor, complete };
+  }
+  return { begin, latest: (root) => root ? users.get(root)?.latest : void 0 };
+}
+
 // src/server/routes.ts
-var CONTROL_KEYS = /* @__PURE__ */ new Set(["forceAllModels", "exclusions", "maxRetries", "logRequestBody", "log"]);
+var CONTROL_KEYS = /* @__PURE__ */ new Set(["forceAllModels", "exclusions", "maxRetries", "signatureReplayDepth", "logRequestBody", "log"]);
 var LOG_KEYS = /* @__PURE__ */ new Set(["enabled", "level", "modules"]);
 function validLog(value) {
   return isObject(value) && Object.keys(value).every((key) => LOG_KEYS.has(key)) && (value.enabled === void 0 || typeof value.enabled === "boolean") && (value.level === void 0 || LOG_LEVELS.some((level) => level === value.level)) && (value.modules === void 0 || value.modules === "*" || Array.isArray(value.modules) && value.modules.length <= MAX_LOG_MODULES && value.modules.every((item) => typeof item === "string"));
 }
 function validControls(value) {
-  return isObject(value) && Object.keys(value).every((key) => CONTROL_KEYS.has(key)) && (value.forceAllModels === void 0 || typeof value.forceAllModels === "boolean") && (value.logRequestBody === void 0 || typeof value.logRequestBody === "boolean") && (value.maxRetries === void 0 || value.maxRetries === 0 || value.maxRetries === 1 || value.maxRetries === 2) && (value.exclusions === void 0 || Array.isArray(value.exclusions) && value.exclusions.length <= MAX_EXCLUSIONS && value.exclusions.every((item) => typeof item === "string" && item.length <= MAX_EXCLUSION_LENGTH)) && (value.log === void 0 || validLog(value.log));
+  return isObject(value) && Object.keys(value).every((key) => CONTROL_KEYS.has(key)) && (value.forceAllModels === void 0 || typeof value.forceAllModels === "boolean") && (value.logRequestBody === void 0 || typeof value.logRequestBody === "boolean") && (value.signatureReplayDepth === void 0 || validReplayDepth(value.signatureReplayDepth)) && (value.maxRetries === void 0 || value.maxRetries === 0 || value.maxRetries === 1 || value.maxRetries === 2) && (value.exclusions === void 0 || Array.isArray(value.exclusions) && value.exclusions.length <= MAX_EXCLUSIONS && value.exclusions.every((item) => typeof item === "string" && item.length <= MAX_EXCLUSION_LENGTH)) && (value.log === void 0 || validLog(value.log));
 }
 function requestControls(request, body) {
   const values = request.headersDistinct[CONTROLS_HEADER.toLowerCase()];
@@ -685,12 +852,13 @@ function googleRequest(value) {
 function directories(request) {
   const candidate = "user" in request ? request.user : null;
   if (!isObject(candidate) || !isObject(candidate.directories) || !Object.values(candidate.directories).every((value) => typeof value === "string")) {
-    throw new AgtError(401, "HOST_IDENTITY", "\u5BBF\u4E3B\u6CA1\u6709\u63D0\u4F9B\u5F53\u524D\u767B\u5F55\u7528\u6237\u8EAB\u4EFD\uFF0C\u8BF7\u5237\u65B0\u9152\u9986\u540E\u91CD\u8BD5\u3002");
+    return void 0;
   }
   return candidate.directories;
 }
 function registerRoutes(router, host, active, retryBaseMs = 1e3) {
-  router.get("/health", (_request, response) => {
+  const stats = createSignatureStats();
+  router.get("/health", (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.status(host ? 200 : 503).json({
       id: PLUGIN_ID,
@@ -698,6 +866,9 @@ function registerRoutes(router, host, active, retryBaseMs = 1e3) {
       version: VERSION,
       ready: Boolean(host),
       controlsHeader: true,
+      signatureReplay: true,
+      textSignaturesEnabled: Boolean(host?.getConfigValue("gemini.thoughtSignatures", true, "boolean")),
+      signatureStats: stats.latest(directories(request)?.root),
       message: host ? "\u540E\u53F0\u63D2\u4EF6\u5DF2\u5C31\u7EEA\u3002" : "\u5BBF\u4E3B\u63A5\u53E3\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u67E5\u770B\u7EC8\u7AEF\u4E2D\u7684\u63D2\u4EF6\u542F\u52A8\u63D0\u793A\u3002"
     });
   });
@@ -714,9 +885,14 @@ function registerRoutes(router, host, active, retryBaseMs = 1e3) {
       if (!host) throw new AgtError(503, "HOST_INCOMPATIBLE", "\u540E\u53F0\u63D2\u4EF6\u5C1A\u672A\u5C31\u7EEA\uFF0C\u8BF7\u91CD\u65B0\u68C0\u6D4B\u8FDE\u63A5\u72B6\u6001\u3002");
       const body = googleRequest(request.body);
       const controls = requestControls(request, body);
-      const input = { body, user: { directories: directories(request) } };
-      const plan = await buildUpstreamPlan(input, host, controls);
-      if (!controller.signal.aborted) await generate(plan, host, controls, response, controller.signal, retryBaseMs);
+      const dirs = directories(request);
+      if (!dirs) throw new AgtError(401, "HOST_IDENTITY", "\u5BBF\u4E3B\u6CA1\u6709\u63D0\u4F9B\u5F53\u524D\u767B\u5F55\u7528\u6237\u8EAB\u4EFD\uFF0C\u8BF7\u5237\u65B0\u9152\u9986\u540E\u91CD\u8BD5\u3002");
+      const input = { body, user: { directories: dirs } };
+      const history = stats.begin(dirs.root);
+      const plan = await buildUpstreamPlan(input, host, controls, history.observeFloor);
+      if (controller.signal.aborted) return;
+      const result = await generate(plan, host, controls, response, controller.signal, retryBaseMs);
+      if (result && !controller.signal.aborted) history.complete(result.usage, result.stripped);
     } catch (caught) {
       if (!controller.signal.aborted && !response.headersSent) {
         const error = caught instanceof AgtError ? caught : new AgtError(400, "HOST_CONVERSION", "\u5BBF\u4E3B\u65E0\u6CD5\u8F6C\u6362\u8BE5\u8BF7\u6C42\u6216\u5B8C\u6210\u9274\u6743\uFF0C\u8BF7\u68C0\u67E5 Google \u8FDE\u63A5\u914D\u7F6E\u3002");

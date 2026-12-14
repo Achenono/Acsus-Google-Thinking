@@ -26,6 +26,10 @@ var MAX_CONTROLS_HEADER_BYTES = 4096;
 var MAX_EXCLUSIONS = 30;
 var MAX_EXCLUSION_LENGTH = 80;
 var MAX_LOG_MODULES = 20;
+var DEFAULT_SIGNATURE_REPLAY_DEPTH = 1;
+function validReplayDepth(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= -1;
+}
 var LOG_LEVELS = ["debug", "info", "warn", "error"];
 function defaultSettings(development = false) {
   return {
@@ -33,6 +37,7 @@ function defaultSettings(development = false) {
     forceAllModels: false,
     exclusions: [],
     maxRetries: 1,
+    signatureReplayDepth: DEFAULT_SIGNATURE_REPLAY_DEPTH,
     logRequestBody: true,
     log: { enabled: true, level: development ? "info" : "warn", modules: "*" },
     repositoryUrl: ""
@@ -46,6 +51,7 @@ function normalizeControls(value) {
     forceAllModels: value.forceAllModels === true,
     exclusions: Array.isArray(value.exclusions) ? value.exclusions.filter((item) => typeof item === "string").slice(0, MAX_EXCLUSIONS).map((item) => item.trim().toLowerCase().slice(0, MAX_EXCLUSION_LENGTH)).filter(Boolean) : [],
     maxRetries: value.maxRetries === 0 || value.maxRetries === 2 ? value.maxRetries : 1,
+    signatureReplayDepth: validReplayDepth(value.signatureReplayDepth) ? value.signatureReplayDepth : DEFAULT_SIGNATURE_REPLAY_DEPTH,
     logRequestBody: value.logRequestBody !== false,
     log: {
       enabled: log.enabled !== false,
@@ -211,6 +217,40 @@ async function readGeneration(input, init, url) {
     return null;
   }
 }
+function wireControls(settings, backend) {
+  const controls = normalizeControls(settings);
+  if (backend.signatureReplay) return controls;
+  const { signatureReplayDepth: _depth, ...legacy } = controls;
+  return legacy;
+}
+function limitLegacyHistory(payload, depth) {
+  if (!Array.isArray(payload.messages)) return false;
+  let signedGroup = false;
+  let older = depth === 0;
+  let changed = false;
+  for (let index = payload.messages.length - 1; index >= 0; index--) {
+    const message = payload.messages[index];
+    if (!isObject(message)) continue;
+    const model = message.role === "assistant" || message.role === "model";
+    if (!model && signedGroup) older = true;
+    if (typeof message.signature !== "string" || !message.signature) continue;
+    const text = Array.isArray(message.content) ? message.content.some((part) => isObject(part) && part.type === "text" && typeof part.text === "string" && part.text !== "") : Boolean(message.content) && !(Array.isArray(message.tool_calls) && message.tool_calls.length);
+    if (older || !model || !text) {
+      delete message.signature;
+      changed = true;
+    } else signedGroup = true;
+  }
+  return changed;
+}
+async function rejectedControlsHeader(response) {
+  if (!response.headers.has("X-AGT-Server")) return false;
+  try {
+    const data = await response.clone().json();
+    return isObject(data) && isObject(data.error) && data.error.code === "INVALID_CONTROLS_HEADER";
+  } catch {
+    return false;
+  }
+}
 function encodeControlsHeader(controls) {
   const json = JSON.stringify(controls);
   if (json.length > MAX_CONTROLS_HEADER_BYTES) return null;
@@ -235,13 +275,21 @@ function createThinkingFetch(originalFetch, origin, settings, health, enabled = 
     if (!backend.ready || !enabled()) return originalFetch(input, init);
     const latest = settings();
     if (!latest.enabled || !acceptsModel(model, latest)) return originalFetch(input, init);
-    const header = native && backend.controlsHeader ? encodeControlsHeader(normalizeControls(latest)) : null;
+    const controls = wireControls(latest, backend);
+    const header = native && backend.controlsHeader ? encodeControlsHeader(controls) : null;
     let response;
     if (native && header !== null) {
       native.init.signal?.throwIfAborted();
+      if (!backend.signatureReplay && native.init.body.includes('"signature"')) {
+        const payload = parseObject(native.init.body);
+        if (payload && limitLegacyHistory(payload, latest.signatureReplayDepth)) native.init.body = JSON.stringify(payload);
+      }
       native.init.headers.set(CONTROLS_HEADER, header);
       url.pathname = `${PLUGIN_PATH}/generate`;
       response = await originalFetch(url, native.init);
+      if (response.status === 400 && "signatureReplayDepth" in controls && typeof controls.signatureReplayDepth === "number" && await rejectedControlsHeader(response)) {
+        return retryLegacyHeader(url, native, response, controls.signatureReplayDepth);
+      }
     } else {
       const generation = decoded ?? await readGeneration(input, init, url);
       const legacySettings = decoded ? latest : settings();
@@ -249,7 +297,8 @@ function createThinkingFetch(originalFetch, origin, settings, health, enabled = 
       generation.request.signal.throwIfAborted();
       url.pathname = `${PLUGIN_PATH}/generate`;
       const redirected = new Request(url, generation.request);
-      const updated = new Request(redirected, { body: JSON.stringify({ ...generation.payload, _agt: normalizeControls(legacySettings) }) });
+      if (!backend.signatureReplay) limitLegacyHistory(generation.payload, legacySettings.signatureReplayDepth);
+      const updated = new Request(redirected, { body: JSON.stringify({ ...generation.payload, _agt: wireControls(legacySettings, backend) }) });
       updated.headers.delete(CONTROLS_HEADER);
       response = await originalFetch(updated);
     }
@@ -259,6 +308,29 @@ function createThinkingFetch(originalFetch, origin, settings, health, enabled = 
       return originalFetch(input, init);
     }
     return response;
+  }
+  async function retryLegacyHeader(url, native, rejected, sentDepth) {
+    native.init.signal?.throwIfAborted();
+    if (!enabled()) return rejected;
+    const backend = await health(true);
+    native.init.signal?.throwIfAborted();
+    if (!backend.ready || backend.signatureReplay || !enabled()) return rejected;
+    const config = settings();
+    if (!config.enabled || !acceptsModel(native.model, config)) return rejected;
+    const payload = parseObject(native.init.body);
+    if (!payload) return rejected;
+    limitLegacyHistory(payload, sentDepth === 0 ? 0 : config.signatureReplayDepth);
+    const controls = wireControls(config, backend);
+    const headers = new Headers(native.init.headers);
+    const header = backend.controlsHeader ? encodeControlsHeader(controls) : null;
+    if (header === null) {
+      headers.delete(CONTROLS_HEADER);
+      payload._agt = controls;
+    } else {
+      headers.set(CONTROLS_HEADER, header);
+      delete payload._agt;
+    }
+    return originalFetch(url, { ...native.init, headers, body: JSON.stringify(payload) });
   }
 }
 function createFetchController(target, settings, health, missingRoute, context) {
@@ -294,10 +366,15 @@ function createFetchController(target, settings, health, missingRoute, context) 
 }
 
 // src/frontend/health.ts
+function validStats(value) {
+  const count = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  return isObject(value) && count(value.sentCount) && count(value.skippedCount) && count(value.sentThoughtTokens) && count(value.savedThoughtTokens) && typeof value.sentUnknown === "boolean" && typeof value.skippedUnknown === "boolean" && (value.promptTokenCount === null || count(value.promptTokenCount)) && (value.thoughtsTokenCount === null || count(value.thoughtsTokenCount));
+}
 function createHealthChecker(fetch, origin, changed, timeoutMs = 3e3) {
   let value = { ready: false, version: "", message: "\u5C1A\u672A\u68C0\u6D4B\u540E\u53F0\u63D2\u4EF6\u3002" };
   let checkedAt = 0;
   let current = null;
+  let popupOnly = false;
   let controller = null;
   let timer = null;
   let generation = 0;
@@ -321,10 +398,20 @@ function createHealthChecker(fetch, origin, changed, timeoutMs = 3e3) {
       cancel();
       update({ ready: false, version: "", message: "\u540E\u53F0\u63D2\u4EF6\u8DEF\u7531\u4E0D\u53EF\u7528\uFF0C\u5F53\u524D\u7EE7\u7EED\u4F7F\u7528\u9152\u9986\u539F\u751F\u53D1\u9001\u3002" });
     },
-    cancel,
-    async check(force = false) {
-      if (current) return current;
+    cancel() {
+      cancel();
+      value = { ready: false, version: "", message: "\u5C1A\u672A\u68C0\u6D4B\u540E\u53F0\u63D2\u4EF6\u3002" };
+    },
+    closePopup() {
+      if (current && popupOnly) cancel();
+    },
+    async check(force = false, source = "app") {
+      if (current) {
+        if (source === "app") popupOnly = false;
+        return current;
+      }
       if (!force && checkedAt && Date.now() - checkedAt < 3e4) return value;
+      popupOnly = source === "popup";
       const identity = ++generation;
       const requestController = new AbortController();
       controller = requestController;
@@ -344,6 +431,9 @@ function createHealthChecker(fetch, origin, changed, timeoutMs = 3e3) {
             return publish({
               ready: true,
               controlsHeader: data.controlsHeader === true,
+              signatureReplay: data.signatureReplay === true,
+              textSignaturesEnabled: data.textSignaturesEnabled !== false,
+              ...validStats(data.signatureStats) ? { signatureStats: data.signatureStats } : {},
               version: data.version,
               message: "\u540E\u53F0\u63D2\u4EF6\u5DF2\u8FDE\u63A5\u3002"
             });
@@ -485,6 +575,50 @@ var POPUP_TEMPLATE = `
     <option value="2">2 \u6B21</option>
   </select>
 </label>
+<div class="agt-section">
+  <div class="agt-row">
+    <label class="agt-label" for="agt-signature-replay-preset">\u601D\u8003\u7B7E\u540D\u4FDD\u7559\u697C\u6570</label>
+    <div class="agt-depth-controls">
+      <select class="text_pole agt-select" id="agt-signature-replay-preset" data-agt="signature-replay-preset">
+        <option value="0">0 \u697C\uFF08\u4E0D\u53D1\uFF09</option>
+        <option value="1">1 \u697C\uFF08\u9ED8\u8BA4\uFF09</option>
+        <option value="2">2 \u697C</option>
+        <option value="3">3 \u697C</option>
+        <option value="5">5 \u697C</option>
+        <option value="-1">\u5168\u90E8</option>
+        <option value="custom">\u81EA\u5B9A\u4E49</option>
+      </select>
+      <input class="text_pole agt-input agt-depth-input" type="text" inputmode="numeric" maxlength="4" data-agt="signature-replay-custom" aria-label="\u81EA\u5B9A\u4E49\u601D\u8003\u7B7E\u540D\u4FDD\u7559\u697C\u6570" placeholder="\u975E\u8D1F\u6574\u6570" spellcheck="false" autocomplete="off" hidden>
+    </div>
+  </div>
+  <p class="agt-note agt-field-error" data-agt="signature-replay-error" role="alert" hidden></p>
+  <p class="agt-note" data-agt="signature-replay-hint">\u5386\u53F2\u7B7E\u540D\u4F1A\u8BA1\u5165\u8F93\u5165 Token\uFF0C20 \u4E07\u4EE5\u4E0A\u90E8\u5206\u6A21\u578B\u53EF\u80FD\u52A0\u4EF7\u3002</p>
+  <div class="agt-stats" data-agt="signature-stats">
+    <p class="agt-note agt-stats-notice" data-agt="signature-notice" role="status" aria-live="polite" hidden></p>
+    <p class="agt-note" data-agt="signature-empty" hidden></p>
+    <div class="agt-stats-grid" data-agt="signature-grid" hidden>
+      <p class="agt-stats-caption">\u6700\u8FD1\u4E00\u6B21\u6210\u529F\u8BF7\u6C42</p>
+      <dl class="agt-stats-list">
+        <div class="agt-stat-row">
+          <dt class="agt-stat-key">\u5DF2\u5E26\u7B7E\u540D</dt>
+          <dd class="agt-stat-val" data-agt="stat-sent"></dd>
+        </div>
+        <div class="agt-stat-row">
+          <dt class="agt-stat-key">\u8DF3\u8FC7\u7B7E\u540D</dt>
+          <dd class="agt-stat-val" data-agt="stat-skipped"></dd>
+        </div>
+        <div class="agt-stat-row">
+          <dt class="agt-stat-key">\u672C\u6B21\u8F93\u5165</dt>
+          <dd class="agt-stat-val" data-agt="stat-prompt"></dd>
+        </div>
+        <div class="agt-stat-row">
+          <dt class="agt-stat-key">\u672C\u6B21\u601D\u8003</dt>
+          <dd class="agt-stat-val" data-agt="stat-thoughts"></dd>
+        </div>
+      </dl>
+    </div>
+  </div>
+</div>
 <details class="agt-guide" data-agt="guide">
   <summary class="agt-guide-summary">\u540E\u53F0\u6FC0\u6D3B\u547D\u4EE4</summary>
   <div class="agt-guide-body">
@@ -496,6 +630,251 @@ var POPUP_TEMPLATE = `
     <p class="agt-note" data-agt="copy-status" role="status" aria-live="polite" hidden></p>
   </div>
 </details>`;
+
+// src/frontend/signature-panel.ts
+var PRESET_REPLAY_DEPTHS = [0, 1, 2, 3, 5, -1];
+var DIGITS_ONLY = /^\d+$/;
+function legacyDisplayDepth(depth) {
+  return depth === 0 ? 0 : DEFAULT_SIGNATURE_REPLAY_DEPTH;
+}
+function isPresetReplayDepth(depth) {
+  return PRESET_REPLAY_DEPTHS.includes(depth);
+}
+function parseCustomReplayDepth(raw) {
+  const trimmed = raw.trim();
+  if (!DIGITS_ONLY.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return validReplayDepth(parsed) && parsed >= 0 ? parsed : null;
+}
+function formatCount(value) {
+  return String(Math.trunc(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+function formatDepthSummary(depth) {
+  if (!validReplayDepth(depth)) return `${DEFAULT_SIGNATURE_REPLAY_DEPTH} \u697C`;
+  if (depth === 0) return "0 \u697C\uFF08\u4E0D\u53D1\uFF09";
+  if (depth === -1) return "\u5168\u90E8";
+  return `${formatCount(depth)} \u697C`;
+}
+function formatMeasuredTokens(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "\u672A\u8FD4\u56DE";
+  return `${formatCount(value)} Token`;
+}
+function formatSignatureSide(count, thoughtTokens, unknown) {
+  const countText = typeof count === "number" && Number.isFinite(count) && count >= 0 ? `${formatCount(count)} \u697C` : "\u672A\u8FD4\u56DE";
+  const hasKnownTokens = typeof thoughtTokens === "number" && Number.isFinite(thoughtTokens) && thoughtTokens > 0;
+  if (unknown && !hasKnownTokens) return `${countText} \xB7 \u5386\u53F2\u601D\u8003\u672A\u8BB0\u5F55`;
+  const tokenText = formatMeasuredTokens(thoughtTokens);
+  const base = `${countText} \xB7 \u5386\u53F2\u601D\u8003 ${tokenText}`;
+  return unknown ? `${base}\uFF08\u90E8\u5206\u65E7\u697C\u5C42\u672A\u8BA1\u5165\uFF09` : base;
+}
+function deriveSignaturePanelView(health, savedDepth) {
+  if (!health.ready) {
+    return {
+      legacyLimited: false,
+      notice: "",
+      empty: "\u672A\u8FDE\u63A5\u540E\u53F0\uFF0C\u6682\u65F6\u65E0\u6CD5\u7EDF\u8BA1\u3002",
+      stats: null
+    };
+  }
+  if (health.signatureReplay !== true) {
+    const savedSuffix = savedDepth === 0 || savedDepth === DEFAULT_SIGNATURE_REPLAY_DEPTH ? "" : `\uFF0C\u5F53\u524D\u6309\u6700\u8FD1 1 \u697C\u751F\u6548\uFF08\u5DF2\u5B58\u8BBE\u7F6E\uFF1A${formatDepthSummary(savedDepth)}\uFF0C\u672A\u8986\u76D6\uFF09`;
+    return {
+      legacyLimited: true,
+      notice: `\u65E7\u7248\u540E\u53F0\u4EC5\u652F\u6301 0 \u697C\uFF08\u4E0D\u53D1\uFF09\u6216\u6700\u8FD1 1 \u697C${savedSuffix}\u3002\u66F4\u65B0\u540E\u53F0\u5E76\u91CD\u542F\u9152\u9986\u540E\u53EF\u81EA\u5B9A\u4E49\u548C\u67E5\u770B\u7EDF\u8BA1\u3002`,
+      empty: "",
+      stats: null
+    };
+  }
+  const notice = health.textSignaturesEnabled === false ? "\u9152\u9986\u5DF2\u5173\u95ED\u6587\u672C\u601D\u8003\u7B7E\u540D\uFF0C\u5386\u53F2\u6587\u672C\u7B7E\u540D\u6682\u4E0D\u53D1\u9001\u3002" : "";
+  const raw = health.signatureStats;
+  if (!raw) {
+    return { legacyLimited: false, notice, empty: "\u53D1\u9001\u4E00\u6B21\u5BF9\u8BDD\u540E\u663E\u793A\u7EDF\u8BA1\u3002", stats: null };
+  }
+  return {
+    legacyLimited: false,
+    notice,
+    empty: "",
+    stats: {
+      sent: formatSignatureSide(raw.sentCount, raw.sentThoughtTokens, raw.sentUnknown === true),
+      skipped: formatSignatureSide(raw.skippedCount, raw.savedThoughtTokens, raw.skippedUnknown === true),
+      prompt: formatMeasuredTokens(raw.promptTokenCount),
+      thoughts: formatMeasuredTokens(raw.thoughtsTokenCount)
+    }
+  };
+}
+function queryRequired(root, key) {
+  const target = root.querySelector(`[data-agt="${key}"]`);
+  if (!(target instanceof HTMLElement)) throw new Error(`AGT signature element missing: ${key}`);
+  return target;
+}
+function wireSignaturePanel(root, settings, changed, signal) {
+  const presetSelect = queryRequired(root, "signature-replay-preset");
+  const customInput = queryRequired(root, "signature-replay-custom");
+  const errorNote = queryRequired(root, "signature-replay-error");
+  const noticeEl = queryRequired(root, "signature-notice");
+  const emptyEl = queryRequired(root, "signature-empty");
+  const gridEl = queryRequired(root, "signature-grid");
+  const sentEl = queryRequired(root, "stat-sent");
+  const skippedEl = queryRequired(root, "stat-skipped");
+  const promptEl = queryRequired(root, "stat-prompt");
+  const thoughtsEl = queryRequired(root, "stat-thoughts");
+  const safeDepth = () => validReplayDepth(settings.signatureReplayDepth) ? settings.signatureReplayDepth : DEFAULT_SIGNATURE_REPLAY_DEPTH;
+  let customMode = !isPresetReplayDepth(safeDepth());
+  let customDraft = customMode ? String(safeDepth()) : "";
+  let legacyLimited = false;
+  let lastHealth = null;
+  const setValidationError = (message) => {
+    errorNote.textContent = message;
+    errorNote.hidden = !message;
+    if (message) customInput.setAttribute("aria-invalid", "true");
+    else customInput.removeAttribute("aria-invalid");
+  };
+  const syncLegacyOptions = (limited) => {
+    for (const option of Array.from(presetSelect.options ?? [])) {
+      option.disabled = limited && option.value !== "0" && option.value !== "1";
+    }
+  };
+  const renderView = (view) => {
+    noticeEl.textContent = view.notice;
+    noticeEl.hidden = !view.notice;
+    emptyEl.textContent = view.empty;
+    emptyEl.hidden = !view.empty;
+    if (view.stats) {
+      gridEl.hidden = false;
+      sentEl.textContent = view.stats.sent;
+      skippedEl.textContent = view.stats.skipped;
+      promptEl.textContent = view.stats.prompt;
+      thoughtsEl.textContent = view.stats.thoughts;
+    } else {
+      gridEl.hidden = true;
+    }
+  };
+  const syncControlsFromState = () => {
+    if (customMode) {
+      presetSelect.value = "custom";
+      customInput.hidden = false;
+      customInput.value = customDraft;
+      const invalid = customDraft.length > 0 && parseCustomReplayDepth(customDraft) === null;
+      setValidationError(invalid ? "\u8BF7\u8F93\u5165\u975E\u8D1F\u6574\u6570\uFF08\u5982 0\u30014\u300110\uFF09\u3002" : "");
+    } else {
+      presetSelect.value = String(safeDepth());
+      customInput.hidden = true;
+      customInput.value = "";
+      setValidationError("");
+    }
+  };
+  const restoreActiveCustomInput = () => {
+    const active = safeDepth();
+    setValidationError("");
+    if (active >= 0) {
+      customDraft = String(active);
+      customInput.value = customDraft;
+    } else {
+      customMode = false;
+      customDraft = "";
+      syncControlsFromState();
+    }
+  };
+  const commitPresetDepth = (next) => {
+    customMode = false;
+    customDraft = "";
+    customInput.hidden = true;
+    customInput.value = "";
+    setValidationError("");
+    if (settings.signatureReplayDepth !== next) {
+      settings.signatureReplayDepth = next;
+      changed();
+    }
+  };
+  syncControlsFromState();
+  presetSelect.addEventListener("change", () => {
+    if (signal.aborted) return;
+    if (legacyLimited) {
+      if (presetSelect.value !== "0" && presetSelect.value !== "1") {
+        presetSelect.value = String(legacyDisplayDepth(safeDepth()));
+        return;
+      }
+      commitPresetDepth(Number(presetSelect.value));
+      if (lastHealth) renderView(deriveSignaturePanelView(lastHealth, safeDepth()));
+      return;
+    }
+    if (presetSelect.value === "custom") {
+      customMode = true;
+      if (!customDraft && safeDepth() >= 0) customDraft = String(safeDepth());
+      customInput.hidden = false;
+      customInput.value = customDraft;
+      const invalid = customDraft.length > 0 && parseCustomReplayDepth(customDraft) === null;
+      setValidationError(invalid ? "\u8BF7\u8F93\u5165\u975E\u8D1F\u6574\u6570\uFF08\u5982 0\u30014\u300110\uFF09\u3002" : "");
+      customInput.focus();
+      if (customInput.value.length > 0) customInput.select();
+      return;
+    }
+    const next = Number(presetSelect.value);
+    if (!validReplayDepth(next)) return;
+    commitPresetDepth(next);
+  }, { signal });
+  customInput.addEventListener("input", () => {
+    if (legacyLimited || signal.aborted) return;
+    customDraft = customInput.value;
+    if (customDraft === "") {
+      setValidationError("");
+      return;
+    }
+    const parsed = parseCustomReplayDepth(customDraft);
+    if (parsed === null) {
+      setValidationError("\u8BF7\u8F93\u5165\u975E\u8D1F\u6574\u6570\uFF08\u5982 0\u30014\u300110\uFF09\u3002");
+      return;
+    }
+    setValidationError("");
+    if (settings.signatureReplayDepth !== parsed) {
+      settings.signatureReplayDepth = parsed;
+      changed();
+    }
+  }, { signal });
+  customInput.addEventListener("blur", () => {
+    if (legacyLimited || !customMode || signal.aborted) return;
+    const parsed = parseCustomReplayDepth(customInput.value);
+    if (parsed === null) {
+      restoreActiveCustomInput();
+      return;
+    }
+    customDraft = String(parsed);
+    customInput.value = customDraft;
+    setValidationError("");
+    if (settings.signatureReplayDepth !== parsed) {
+      settings.signatureReplayDepth = parsed;
+      changed();
+    }
+  }, { signal });
+  customInput.addEventListener("keydown", (event) => {
+    if (legacyLimited || signal.aborted || event.key !== "Enter") return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, { signal });
+  return {
+    updateHealth(health) {
+      if (signal.aborted) return;
+      lastHealth = health;
+      const activeDepth = safeDepth();
+      const view = deriveSignaturePanelView(health, activeDepth);
+      if (view.legacyLimited !== legacyLimited) {
+        legacyLimited = view.legacyLimited;
+        syncLegacyOptions(legacyLimited);
+        customInput.disabled = legacyLimited;
+        if (legacyLimited) {
+          presetSelect.value = String(legacyDisplayDepth(activeDepth));
+          customInput.hidden = true;
+          setValidationError("");
+        } else {
+          syncControlsFromState();
+        }
+      } else if (legacyLimited) {
+        presetSelect.value = String(legacyDisplayDepth(activeDepth));
+      }
+      renderView(view);
+    }
+  };
+}
 
 // src/frontend/panel.ts
 function element(root, key) {
@@ -538,8 +917,12 @@ function buildPopupDom(settings, initialHealth, changed, recheck) {
     settings.repositoryUrl = repository.value;
     changed();
   };
-  root.addEventListener("change", syncSettings, { signal });
+  enabled.addEventListener("change", syncSettings, { signal });
+  logRequestBody.addEventListener("change", syncSettings, { signal });
+  retries.addEventListener("change", syncSettings, { signal });
+  repository.addEventListener("change", syncSettings, { signal });
   repository.addEventListener("input", syncSettings, { signal });
+  const signaturePanel = wireSignaturePanel(root, settings, changed, signal);
   recheckBtn.addEventListener("click", async () => {
     recheckBtn.disabled = true;
     recheckBtn.textContent = "\u68C0\u6D4B\u4E2D\u2026";
@@ -554,7 +937,9 @@ function buildPopupDom(settings, initialHealth, changed, recheck) {
   }, { signal });
   wireCopyButtons(root, settings, signal);
   const updateHealth = (health) => {
-    if (!disposed) applyHealthBadge(root, guide, health, userToggledGuide || guide.contains(document.activeElement));
+    if (disposed) return;
+    applyHealthBadge(root, guide, health, userToggledGuide || guide.contains(document.activeElement));
+    signaturePanel.updateHealth(health);
   };
   updateHealth(initialHealth);
   return {
@@ -739,7 +1124,7 @@ function createApp() {
     popup?.updateHealth(value);
   });
   const config = () => settings ?? normalizeSettings(null, false);
-  const controller = createFetchController(window, config, () => health.check(), () => health.invalidate(), () => context);
+  const controller = createFetchController(window, config, health.check, () => health.invalidate(), () => context);
   const save = () => {
     if (!context || !settings) return;
     context.extensionSettings[PLUGIN_ID] = settings;
@@ -757,12 +1142,14 @@ function createApp() {
   const showPopup = () => {
     if (!active || !context || !settings || popup) return;
     let finished = false;
-    const session = openSettingsPopup(context, settings, health.value(), save, () => health.check(true), () => {
+    const refresh = () => health.check(true, "popup");
+    const session = openSettingsPopup(context, settings, health.value(), save, refresh, () => {
+      health.closePopup();
       finished = true;
       popup = null;
     });
     if (!finished) popup = session;
-    if (popup && !health.value().ready) void health.check();
+    if (popup) void refresh();
   };
   const attachTrigger = () => {
     if (!active || trigger || !settings) return;
