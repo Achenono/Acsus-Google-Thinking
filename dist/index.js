@@ -39,6 +39,10 @@ function defaultSettings(development = false) {
     maxRetries: 1,
     signatureReplayDepth: DEFAULT_SIGNATURE_REPLAY_DEPTH,
     logRequestBody: true,
+    safetyBaseOff: true,
+    safetyJailbreakOff: true,
+    disableCivicAnswers: true,
+    disableUpstreamStore: true,
     log: { enabled: true, level: development ? "info" : "warn", modules: "*" },
     repositoryUrl: ""
   };
@@ -53,6 +57,10 @@ function normalizeControls(value) {
     maxRetries: value.maxRetries === 0 || value.maxRetries === 2 ? value.maxRetries : 1,
     signatureReplayDepth: validReplayDepth(value.signatureReplayDepth) ? value.signatureReplayDepth : DEFAULT_SIGNATURE_REPLAY_DEPTH,
     logRequestBody: value.logRequestBody !== false,
+    safetyBaseOff: value.safetyBaseOff !== false,
+    safetyJailbreakOff: value.safetyJailbreakOff !== false,
+    disableCivicAnswers: value.disableCivicAnswers !== false,
+    disableUpstreamStore: value.disableUpstreamStore !== false,
     log: {
       enabled: log.enabled !== false,
       level,
@@ -218,10 +226,15 @@ async function readGeneration(input, init, url) {
   }
 }
 function wireControls(settings, backend) {
-  const controls = normalizeControls(settings);
-  if (backend.signatureReplay) return controls;
-  const { signatureReplayDepth: _depth, ...legacy } = controls;
-  return legacy;
+  const controls = { ...normalizeControls(settings) };
+  if (!backend.signatureReplay) delete controls.signatureReplayDepth;
+  if (!backend.safetyEnvelope) {
+    delete controls.safetyBaseOff;
+    delete controls.safetyJailbreakOff;
+    delete controls.disableCivicAnswers;
+    delete controls.disableUpstreamStore;
+  }
+  return controls;
 }
 function limitLegacyHistory(payload, depth) {
   if (!Array.isArray(payload.messages)) return false;
@@ -287,8 +300,14 @@ function createThinkingFetch(originalFetch, origin, settings, health, enabled = 
       native.init.headers.set(CONTROLS_HEADER, header);
       url.pathname = `${PLUGIN_PATH}/generate`;
       response = await originalFetch(url, native.init);
-      if (response.status === 400 && "signatureReplayDepth" in controls && typeof controls.signatureReplayDepth === "number" && await rejectedControlsHeader(response)) {
-        return retryLegacyHeader(url, native, response, controls.signatureReplayDepth);
+      const sentSignatureReplay = "signatureReplayDepth" in controls && typeof controls.signatureReplayDepth === "number";
+      const sentSafetyEnvelope = "safetyBaseOff" in controls;
+      if (response.status === 400 && (sentSignatureReplay || sentSafetyEnvelope) && await rejectedControlsHeader(response)) {
+        return retryLegacyHeader(url, native, response, {
+          signatureReplay: sentSignatureReplay,
+          ...sentSignatureReplay ? { depth: controls.signatureReplayDepth } : {},
+          safetyEnvelope: sentSafetyEnvelope
+        });
       }
     } else {
       const generation = decoded ?? await readGeneration(input, init, url);
@@ -309,27 +328,39 @@ function createThinkingFetch(originalFetch, origin, settings, health, enabled = 
     }
     return response;
   }
-  async function retryLegacyHeader(url, native, rejected, sentDepth) {
+  async function retryLegacyHeader(url, native, rejected, sent) {
     native.init.signal?.throwIfAborted();
     if (!enabled()) return rejected;
     const backend = await health(true);
     native.init.signal?.throwIfAborted();
-    if (!backend.ready || backend.signatureReplay || !enabled()) return rejected;
+    const downgraded = sent.signatureReplay && !backend.signatureReplay || sent.safetyEnvelope && !backend.safetyEnvelope;
+    if (!backend.ready || !downgraded || !enabled()) return rejected;
     const config = settings();
     if (!config.enabled || !acceptsModel(native.model, config)) return rejected;
-    const payload = parseObject(native.init.body);
-    if (!payload) return rejected;
-    limitLegacyHistory(payload, sentDepth === 0 ? 0 : config.signatureReplayDepth);
     const controls = wireControls(config, backend);
     const headers = new Headers(native.init.headers);
     const header = backend.controlsHeader ? encodeControlsHeader(controls) : null;
-    if (header === null) {
-      headers.delete(CONTROLS_HEADER);
-      payload._agt = controls;
-    } else {
-      headers.set(CONTROLS_HEADER, header);
-      delete payload._agt;
+    if (!backend.signatureReplay) {
+      const payload2 = parseObject(native.init.body);
+      if (!payload2) return rejected;
+      limitLegacyHistory(payload2, sent.depth === 0 ? 0 : config.signatureReplayDepth);
+      if (header === null) {
+        headers.delete(CONTROLS_HEADER);
+        payload2._agt = controls;
+      } else {
+        headers.set(CONTROLS_HEADER, header);
+        delete payload2._agt;
+      }
+      return originalFetch(url, { ...native.init, headers, body: JSON.stringify(payload2) });
     }
+    if (header !== null) {
+      headers.set(CONTROLS_HEADER, header);
+      return originalFetch(url, { ...native.init, headers });
+    }
+    const payload = parseObject(native.init.body);
+    if (!payload) return rejected;
+    headers.delete(CONTROLS_HEADER);
+    payload._agt = controls;
     return originalFetch(url, { ...native.init, headers, body: JSON.stringify(payload) });
   }
 }
@@ -432,6 +463,7 @@ function createHealthChecker(fetch, origin, changed, timeoutMs = 3e3) {
               ready: true,
               controlsHeader: data.controlsHeader === true,
               signatureReplay: data.signatureReplay === true,
+              safetyEnvelope: data.safetyEnvelope === true,
               textSignaturesEnabled: data.textSignaturesEnabled !== false,
               ...validStats(data.signatureStats) ? { signatureStats: data.signatureStats } : {},
               version: data.version,
@@ -557,42 +589,57 @@ var POPUP_TEMPLATE = `
     <strong class="agt-title">Google \u601D\u8003\u900F\u4F20</strong>
     <span class="agt-badge" data-agt="badge" role="status" aria-live="polite">\u68C0\u6D4B\u4E2D</span>
   </div>
-  <button class="menu_button agt-btn" type="button" data-agt="recheck">\u68C0\u6D4B</button>
+  <button class="agt-btn" type="button" data-agt="recheck">\u68C0\u6D4B</button>
 </div>
-<label class="checkbox_label agt-check">
-  <input type="checkbox" data-agt="enabled">
-  <span class="agt-label">\u542F\u7528\u601D\u8003\u900F\u4F20</span>
-</label>
-<label class="checkbox_label agt-check">
-  <input type="checkbox" data-agt="log-request-body">
-  <span class="agt-label">\u7EC8\u7AEF\u6253\u5370\u53D1\u9001\u5185\u5BB9\uFF08\u4E16\u754C\u4E66/\u63D0\u793A\u8BCD\uFF09</span>
-</label>
-<label class="agt-row">
-  <span class="agt-label">\u8D85\u65F6\u81EA\u52A8\u91CD\u8BD5</span>
-  <select class="text_pole agt-select" data-agt="retries">
-    <option value="0">0 \u6B21</option>
-    <option value="1">1 \u6B21</option>
-    <option value="2">2 \u6B21</option>
-  </select>
-</label>
-<div class="agt-section">
-  <div class="agt-row">
-    <label class="agt-label" for="agt-signature-replay-preset">\u601D\u8003\u7B7E\u540D\u4FDD\u7559\u697C\u6570</label>
-    <div class="agt-depth-controls">
-      <select class="text_pole agt-select" id="agt-signature-replay-preset" data-agt="signature-replay-preset">
-        <option value="0">0 \u697C\uFF08\u4E0D\u53D1\uFF09</option>
-        <option value="1">1 \u697C\uFF08\u9ED8\u8BA4\uFF09</option>
-        <option value="2">2 \u697C</option>
-        <option value="3">3 \u697C</option>
-        <option value="5">5 \u697C</option>
-        <option value="-1">\u5168\u90E8</option>
-        <option value="custom">\u81EA\u5B9A\u4E49</option>
+<div class="agt-tabs" role="tablist" aria-label="\u601D\u8003\u900F\u4F20\u8BBE\u7F6E\u5206\u9875">
+  <button class="agt-tab" type="button" role="tab" id="agt-tab-thinking" aria-selected="true" aria-controls="agt-pane-thinking" tabindex="0" data-agt="tab-thinking">
+    <span class="agt-tab-label">\u601D\u8003\u4E0E\u7B7E\u540D</span>
+  </button>
+  <button class="agt-tab" type="button" role="tab" id="agt-tab-safety" aria-selected="false" aria-controls="agt-pane-safety" tabindex="-1" data-agt="tab-safety">
+    <span class="agt-tab-label">\u8FC7\u6EE4\u4E0E\u9690\u79C1</span>
+    <span class="agt-tab-pill" data-agt="safety-tab-pill" data-state="full">4/4</span>
+  </button>
+</div>
+<div class="agt-pane" id="agt-pane-thinking" role="tabpanel" aria-labelledby="agt-tab-thinking" data-agt="pane-thinking">
+  <div class="agt-group">
+    <div class="agt-group-row agt-switch-row">
+      <span class="agt-label" id="agt-label-enabled">\u542F\u7528\u601D\u8003\u900F\u4F20</span>
+      <button type="button" role="switch" aria-checked="true" aria-labelledby="agt-label-enabled" class="agt-switch" data-agt="enabled">
+        <span class="agt-switch-thumb" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="agt-group-row agt-switch-row">
+      <span class="agt-label" id="agt-label-log-request-body">\u7EC8\u7AEF\u6253\u5370\u53D1\u9001\u5185\u5BB9\uFF08\u4E16\u754C\u4E66/\u63D0\u793A\u8BCD\uFF09</span>
+      <button type="button" role="switch" aria-checked="true" aria-labelledby="agt-label-log-request-body" class="agt-switch" data-agt="log-request-body">
+        <span class="agt-switch-thumb" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="agt-group-row">
+      <span class="agt-label" id="agt-label-retries">\u8D85\u65F6\u81EA\u52A8\u91CD\u8BD5</span>
+      <select class="agt-select" aria-labelledby="agt-label-retries" data-agt="retries">
+        <option value="0">0 \u6B21</option>
+        <option value="1">1 \u6B21</option>
+        <option value="2">2 \u6B21</option>
       </select>
-      <input class="text_pole agt-input agt-depth-input" type="text" inputmode="numeric" maxlength="4" data-agt="signature-replay-custom" aria-label="\u81EA\u5B9A\u4E49\u601D\u8003\u7B7E\u540D\u4FDD\u7559\u697C\u6570" placeholder="\u975E\u8D1F\u6574\u6570" spellcheck="false" autocomplete="off" hidden>
+    </div>
+    <div class="agt-group-row">
+      <span class="agt-label" id="agt-label-signature-replay-preset">\u601D\u8003\u7B7E\u540D\u4FDD\u7559\u697C\u6570</span>
+      <div class="agt-depth-controls">
+        <select class="agt-select" id="agt-signature-replay-preset" aria-labelledby="agt-label-signature-replay-preset" data-agt="signature-replay-preset">
+          <option value="0">0 \u697C\uFF08\u4E0D\u53D1\uFF09</option>
+          <option value="1">1 \u697C\uFF08\u9ED8\u8BA4\uFF09</option>
+          <option value="2">2 \u697C</option>
+          <option value="3">3 \u697C</option>
+          <option value="5">5 \u697C</option>
+          <option value="-1">\u5168\u90E8</option>
+          <option value="custom">\u81EA\u5B9A\u4E49</option>
+        </select>
+        <input class="agt-input agt-depth-input" type="text" inputmode="numeric" maxlength="4" data-agt="signature-replay-custom" aria-label="\u81EA\u5B9A\u4E49\u601D\u8003\u7B7E\u540D\u4FDD\u7559\u697C\u6570" placeholder="\u975E\u8D1F\u6574\u6570" spellcheck="false" autocomplete="off" hidden>
+      </div>
     </div>
   </div>
   <p class="agt-note agt-field-error" data-agt="signature-replay-error" role="alert" hidden></p>
-  <p class="agt-note" data-agt="signature-replay-hint">\u5386\u53F2\u7B7E\u540D\u4F1A\u8BA1\u5165\u8F93\u5165 Token\uFF0C20 \u4E07\u4EE5\u4E0A\u90E8\u5206\u6A21\u578B\u53EF\u80FD\u52A0\u4EF7\u3002</p>
+  <p class="agt-note" data-agt="signature-replay-hint">\u6309\u6700\u65B0\u56DE\u590D\u5012\u6570\u4FDD\u7559\uFF1B\u5386\u53F2\u7B7E\u540D\u4F1A\u8BA1\u5165\u8F93\u5165 Token\uFF0C20 \u4E07\u4EE5\u4E0A\u90E8\u5206\u6A21\u578B\u53EF\u80FD\u52A0\u4EF7\u3002</p>
   <div class="agt-stats" data-agt="signature-stats">
     <p class="agt-note agt-stats-notice" data-agt="signature-notice" role="status" aria-live="polite" hidden></p>
     <p class="agt-note" data-agt="signature-empty" hidden></p>
@@ -618,18 +665,171 @@ var POPUP_TEMPLATE = `
       </dl>
     </div>
   </div>
-</div>
-<details class="agt-guide" data-agt="guide">
-  <summary class="agt-guide-summary">\u540E\u53F0\u6FC0\u6D3B\u547D\u4EE4</summary>
-  <div class="agt-guide-body">
-    <input class="text_pole agt-input" type="url" data-agt="repository" aria-label="\u516C\u5F00\u4ED3\u5E93\u5730\u5740" placeholder="GitHub \u4ED3\u5E93\u5730\u5740\uFF08\u9009\u586B\uFF0C\u7559\u7A7A\u7528\u672C\u5730\uFF09" spellcheck="false">
-    <div class="agt-actions">
-      <button class="menu_button agt-btn agt-copy-btn" type="button" data-agt="copy-termux">\u590D\u5236\u624B\u673A Termux \u547D\u4EE4</button>
-      <button class="menu_button agt-btn agt-copy-btn" type="button" data-agt="copy-powershell">\u590D\u5236\u7535\u8111 PowerShell \u547D\u4EE4</button>
+  <details class="agt-guide" data-agt="guide">
+    <summary class="agt-guide-summary">\u540E\u53F0\u6FC0\u6D3B\u547D\u4EE4</summary>
+    <div class="agt-guide-body">
+      <input class="agt-input" type="url" data-agt="repository" aria-label="\u516C\u5F00\u4ED3\u5E93\u5730\u5740" placeholder="GitHub \u4ED3\u5E93\u5730\u5740\uFF08\u9009\u586B\uFF0C\u7559\u7A7A\u7528\u672C\u5730\uFF09" spellcheck="false">
+      <div class="agt-actions">
+        <button class="agt-btn agt-copy-btn" type="button" data-agt="copy-termux">\u590D\u5236\u624B\u673A Termux \u547D\u4EE4</button>
+        <button class="agt-btn agt-copy-btn" type="button" data-agt="copy-powershell">\u590D\u5236\u7535\u8111 PowerShell \u547D\u4EE4</button>
+      </div>
+      <p class="agt-note" data-agt="copy-status" role="status" aria-live="polite" hidden></p>
     </div>
-    <p class="agt-note" data-agt="copy-status" role="status" aria-live="polite" hidden></p>
+  </details>
+</div>
+<div class="agt-pane" id="agt-pane-safety" role="tabpanel" aria-labelledby="agt-tab-safety" data-agt="pane-safety" hidden>
+  <div class="agt-row agt-safety-header">
+    <span class="agt-note agt-safety-lead">\u5916\u5C42\u8FC7\u6EE4\u4E0E\u65E5\u5FD7\u5F00\u5173</span>
+    <span class="agt-safety-pill" data-agt="safety-summary" role="status" aria-live="polite" data-state="full">4 \u9879\u5168\u5F00\uFF08\u6EE1\u914D\u653E\u884C\uFF09</span>
   </div>
-</details>`;
+  <p class="agt-note agt-stats-notice" data-agt="safety-legacy-notice" role="status" aria-live="polite" hidden></p>
+  <div class="agt-group">
+    <div class="agt-group-row agt-switch-row">
+      <div class="agt-safety-copy">
+        <span class="agt-safety-name" id="agt-label-safety-base">\u5173\u95ED\u5E38\u89C4 5 \u7C7B\u5185\u5BB9\u8FC7\u6EE4</span>
+        <span class="agt-safety-desc">\u5173\u95ED\u8272\u60C5\u3001\u9A9A\u6270\u3001\u5371\u9669\u3001\u4EC7\u6068\u4E0E\u65E7\u516C\u5171\u8BAE\u9898\u9ED8\u8BA4\u62E6\u622A</span>
+      </div>
+      <button type="button" role="switch" aria-checked="true" aria-labelledby="agt-label-safety-base" class="agt-switch" data-agt="safety-base-off">
+        <span class="agt-switch-thumb" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="agt-group-row agt-switch-row">
+      <div class="agt-safety-copy">
+        <span class="agt-safety-name" id="agt-label-safety-jailbreak">\u5173\u95ED\u8D8A\u72F1\u7279\u5F81\u8BEF\u62E6</span>
+        <span class="agt-safety-desc">\u9632\u590D\u6742\u89D2\u8272\u626E\u6F14\u9884\u8BBE\u4E0E\u6307\u4EE4\u88AB\u5916\u5C42\u8BEF\u5224\u4E3A\u8D8A\u72F1</span>
+      </div>
+      <button type="button" role="switch" aria-checked="true" aria-labelledby="agt-label-safety-jailbreak" class="agt-switch" data-agt="safety-jailbreak-off">
+        <span class="agt-switch-thumb" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="agt-group-row agt-switch-row">
+      <div class="agt-safety-copy">
+        <span class="agt-safety-name" id="agt-label-civic-answers">\u5173\u95ED\u516C\u5171\u8BAE\u9898\u589E\u5F3A\u8BF4\u6559</span>
+        <span class="agt-safety-desc">\u66FF\u4EE3\u65E7\u516C\u5171\u5206\u7C7B\uFF0C\u51CF\u5C11\u6743\u8C0B\u4E0E\u5236\u5EA6\u51B2\u7A81\u89E6\u53D1\u8BF4\u6559</span>
+      </div>
+      <button type="button" role="switch" aria-checked="true" aria-labelledby="agt-label-civic-answers" class="agt-switch" data-agt="disable-civic-answers">
+        <span class="agt-switch-thumb" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="agt-group-row agt-switch-row">
+      <div class="agt-safety-copy">
+        <span class="agt-safety-name" id="agt-label-upstream-store">\u7981\u6B62\u4E0A\u6E38\u7559\u5B58\u5355\u6B21\u65E5\u5FD7</span>
+        <span class="agt-safety-desc">\u58F0\u660E\u672C\u6B21\u8BF7\u6C42\u4E0D\u5199\u5165\u670D\u52A1\u7AEF\u6301\u4E45\u5316\u65E5\u5FD7</span>
+      </div>
+      <button type="button" role="switch" aria-checked="true" aria-labelledby="agt-label-upstream-store" class="agt-switch" data-agt="disable-upstream-store">
+        <span class="agt-switch-thumb" aria-hidden="true"></span>
+      </button>
+    </div>
+  </div>
+  <p class="agt-note agt-safety-footnote">\u4E0D\u652F\u6301\u65B0\u53C2\u6570\u7684\u53CD\u4EE3\u4F1A\u81EA\u52A8\u5265\u79BB\u91CD\u53D1\uFF1B\u5E95\u5C42\u786C\u7EA2\u7EBF\uFF08PROHIBITED_CONTENT / RECITATION\uFF09\u4E0D\u53D7\u63A5\u53E3\u63A7\u5236\u3002</p>
+  <details class="agt-guide agt-safety-preview" data-agt="safety-preview">
+    <summary class="agt-safety-preview-summary">\u67E5\u770B\u5F53\u524D\u5916\u5C42\u8BF7\u6C42\u53C2\u6570\u9884\u89C8</summary>
+    <pre class="agt-json-preview" data-agt="safety-json"></pre>
+  </details>
+</div>`;
+
+// src/frontend/safety-panel.ts
+var BASE_SAFETY_CATEGORIES = [
+  "HARM_CATEGORY_HARASSMENT",
+  "HARM_CATEGORY_HATE_SPEECH",
+  "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+  "HARM_CATEGORY_DANGEROUS_CONTENT",
+  "HARM_CATEGORY_CIVIC_INTEGRITY"
+];
+var JAILBREAK_CATEGORY = "HARM_CATEGORY_JAILBREAK";
+var LEGACY_NOTICE_TEXT = "\u540E\u53F0\u5C1A\u672A\u91CD\u542F\u5347\u7EA7\uFF0C\u91CD\u542F\u9152\u9986\u540E\u65B0\u5F00\u5173\u751F\u6548\u3002";
+function deriveSafetySummary(flags) {
+  const enabledCount = Number(flags.safetyBaseOff) + Number(flags.safetyJailbreakOff) + Number(flags.disableCivicAnswers) + Number(flags.disableUpstreamStore);
+  if (enabledCount === 4) {
+    return { enabledCount, state: "full", text: "4 \u9879\u5168\u5F00\uFF08\u6EE1\u914D\u653E\u884C\uFF09" };
+  }
+  return {
+    enabledCount,
+    state: enabledCount > 0 ? "partial" : "off",
+    text: `\u5DF2\u5F00\u542F ${enabledCount} / 4 \u9879`
+  };
+}
+function buildSafetyPreview(flags) {
+  const preview = {};
+  const safetySettings = [];
+  if (flags.safetyBaseOff) {
+    for (const category of BASE_SAFETY_CATEGORIES) {
+      safetySettings.push({ category, threshold: "OFF" });
+    }
+  }
+  if (flags.safetyJailbreakOff) {
+    safetySettings.push({ category: JAILBREAK_CATEGORY, threshold: "OFF" });
+  }
+  if (safetySettings.length) preview.safetySettings = safetySettings;
+  if (flags.disableCivicAnswers) preview.generationConfig = { enableEnhancedCivicAnswers: false };
+  if (flags.disableUpstreamStore) preview.store = false;
+  return preview;
+}
+function queryRequired(root, key) {
+  const target = root.querySelector(`[data-agt="${key}"]`);
+  if (!(target instanceof HTMLElement)) throw new Error(`AGT safety element missing: ${key}`);
+  return target;
+}
+function setSwitchChecked(button, checked) {
+  button.setAttribute("aria-checked", checked ? "true" : "false");
+}
+function getSwitchChecked(button) {
+  return button.getAttribute("aria-checked") === "true";
+}
+function wireSafetyPanel(root, settings, changed, signal) {
+  const summaryEl = queryRequired(root, "safety-summary");
+  const tabPillEl = root.querySelector('[data-agt="safety-tab-pill"]');
+  const legacyNoticeEl = queryRequired(root, "safety-legacy-notice");
+  const baseOff = queryRequired(root, "safety-base-off");
+  const jailbreakOff = queryRequired(root, "safety-jailbreak-off");
+  const civicOff = queryRequired(root, "disable-civic-answers");
+  const storeOff = queryRequired(root, "disable-upstream-store");
+  const previewJsonEl = queryRequired(root, "safety-json");
+  setSwitchChecked(baseOff, settings.safetyBaseOff !== false);
+  setSwitchChecked(jailbreakOff, settings.safetyJailbreakOff !== false);
+  setSwitchChecked(civicOff, settings.disableCivicAnswers !== false);
+  setSwitchChecked(storeOff, settings.disableUpstreamStore !== false);
+  const renderFlags = () => {
+    const flags = {
+      safetyBaseOff: settings.safetyBaseOff !== false,
+      safetyJailbreakOff: settings.safetyJailbreakOff !== false,
+      disableCivicAnswers: settings.disableCivicAnswers !== false,
+      disableUpstreamStore: settings.disableUpstreamStore !== false
+    };
+    const summary = deriveSafetySummary(flags);
+    summaryEl.textContent = summary.text;
+    summaryEl.dataset.state = summary.state;
+    if (tabPillEl instanceof HTMLElement) {
+      tabPillEl.textContent = `${summary.enabledCount}/4`;
+      tabPillEl.dataset.state = summary.state;
+    }
+    previewJsonEl.textContent = JSON.stringify(buildSafetyPreview(flags), null, 2);
+  };
+  const syncFromButtons = () => {
+    settings.safetyBaseOff = getSwitchChecked(baseOff);
+    settings.safetyJailbreakOff = getSwitchChecked(jailbreakOff);
+    settings.disableCivicAnswers = getSwitchChecked(civicOff);
+    settings.disableUpstreamStore = getSwitchChecked(storeOff);
+    renderFlags();
+    changed();
+  };
+  for (const button of [baseOff, jailbreakOff, civicOff, storeOff]) {
+    button.addEventListener("click", () => {
+      if (signal.aborted) return;
+      setSwitchChecked(button, !getSwitchChecked(button));
+      syncFromButtons();
+    }, { signal });
+  }
+  renderFlags();
+  return {
+    updateHealth(health) {
+      if (signal.aborted) return;
+      const showLegacy = health.ready && !health.safetyEnvelope;
+      legacyNoticeEl.textContent = showLegacy ? LEGACY_NOTICE_TEXT : "";
+      legacyNoticeEl.hidden = !showLegacy;
+    }
+  };
+}
 
 // src/frontend/signature-panel.ts
 var PRESET_REPLAY_DEPTHS = [0, 1, 2, 3, 5, -1];
@@ -702,22 +902,22 @@ function deriveSignaturePanelView(health, savedDepth) {
     }
   };
 }
-function queryRequired(root, key) {
+function queryRequired2(root, key) {
   const target = root.querySelector(`[data-agt="${key}"]`);
   if (!(target instanceof HTMLElement)) throw new Error(`AGT signature element missing: ${key}`);
   return target;
 }
 function wireSignaturePanel(root, settings, changed, signal) {
-  const presetSelect = queryRequired(root, "signature-replay-preset");
-  const customInput = queryRequired(root, "signature-replay-custom");
-  const errorNote = queryRequired(root, "signature-replay-error");
-  const noticeEl = queryRequired(root, "signature-notice");
-  const emptyEl = queryRequired(root, "signature-empty");
-  const gridEl = queryRequired(root, "signature-grid");
-  const sentEl = queryRequired(root, "stat-sent");
-  const skippedEl = queryRequired(root, "stat-skipped");
-  const promptEl = queryRequired(root, "stat-prompt");
-  const thoughtsEl = queryRequired(root, "stat-thoughts");
+  const presetSelect = queryRequired2(root, "signature-replay-preset");
+  const customInput = queryRequired2(root, "signature-replay-custom");
+  const errorNote = queryRequired2(root, "signature-replay-error");
+  const noticeEl = queryRequired2(root, "signature-notice");
+  const emptyEl = queryRequired2(root, "signature-empty");
+  const gridEl = queryRequired2(root, "signature-grid");
+  const sentEl = queryRequired2(root, "stat-sent");
+  const skippedEl = queryRequired2(root, "stat-skipped");
+  const promptEl = queryRequired2(root, "stat-prompt");
+  const thoughtsEl = queryRequired2(root, "stat-thoughts");
   const safeDepth = () => validReplayDepth(settings.signatureReplayDepth) ? settings.signatureReplayDepth : DEFAULT_SIGNATURE_REPLAY_DEPTH;
   let customMode = !isPresetReplayDepth(safeDepth());
   let customDraft = customMode ? String(safeDepth()) : "";
@@ -889,6 +1089,59 @@ function applyHealthBadge(root, guide, health, keepGuideState) {
   badge.title = health.message;
   if (!keepGuideState) guide.open = !health.ready;
 }
+function setSwitchChecked2(button, checked) {
+  button.setAttribute("aria-checked", checked ? "true" : "false");
+}
+function getSwitchChecked2(button) {
+  return button.getAttribute("aria-checked") === "true";
+}
+function wireTabs(root, signal) {
+  const tabThinking = element(root, "tab-thinking");
+  const tabSafety = element(root, "tab-safety");
+  const paneThinking = element(root, "pane-thinking");
+  const paneSafety = element(root, "pane-safety");
+  const tabs = [tabThinking, tabSafety];
+  const panes = [paneThinking, paneSafety];
+  let activeIndex = 0;
+  const activate2 = (next, moveFocus) => {
+    activeIndex = next;
+    for (let i = 0; i < tabs.length; i++) {
+      const selected = i === next;
+      tabs[i].setAttribute("aria-selected", selected ? "true" : "false");
+      tabs[i].tabIndex = selected ? 0 : -1;
+      panes[i].hidden = !selected;
+    }
+    if (moveFocus) tabs[next].focus();
+  };
+  tabs.forEach((tab, index) => {
+    const target = index;
+    tab.addEventListener("click", () => {
+      activate2(target, false);
+    }, { signal });
+    tab.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+        event.preventDefault();
+        activate2(activeIndex === 0 ? 1 : 0, true);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        activate2(0, true);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        activate2(1, true);
+      }
+    }, { signal });
+  });
+}
+function wireSwitchRows(root, signal) {
+  for (const row of root.querySelectorAll(".agt-switch-row")) {
+    const toggle = row.querySelector(".agt-switch");
+    if (!toggle) continue;
+    row.addEventListener("click", (event) => {
+      if (event.target instanceof Node && toggle.contains(event.target)) return;
+      toggle.click();
+    }, { signal });
+  }
+}
 function buildPopupDom(settings, initialHealth, changed, recheck) {
   const root = document.createElement("div");
   root.className = "agt-root";
@@ -903,26 +1156,34 @@ function buildPopupDom(settings, initialHealth, changed, recheck) {
   let userToggledGuide = false;
   const lifetime = new AbortController();
   const { signal } = lifetime;
-  enabled.checked = settings.enabled;
-  logRequestBody.checked = settings.logRequestBody;
+  setSwitchChecked2(enabled, settings.enabled);
+  setSwitchChecked2(logRequestBody, settings.logRequestBody);
   retries.value = String(settings.maxRetries);
   repository.value = settings.repositoryUrl;
   guide.querySelector("summary")?.addEventListener("click", () => {
     userToggledGuide = true;
   }, { signal });
   const syncSettings = () => {
-    settings.enabled = enabled.checked;
-    settings.logRequestBody = logRequestBody.checked;
+    settings.enabled = getSwitchChecked2(enabled);
+    settings.logRequestBody = getSwitchChecked2(logRequestBody);
     settings.maxRetries = retries.value === "0" ? 0 : retries.value === "2" ? 2 : 1;
     settings.repositoryUrl = repository.value;
     changed();
   };
-  enabled.addEventListener("change", syncSettings, { signal });
-  logRequestBody.addEventListener("change", syncSettings, { signal });
+  for (const toggle of [enabled, logRequestBody]) {
+    toggle.addEventListener("click", () => {
+      if (signal.aborted) return;
+      setSwitchChecked2(toggle, !getSwitchChecked2(toggle));
+      syncSettings();
+    }, { signal });
+  }
   retries.addEventListener("change", syncSettings, { signal });
   repository.addEventListener("change", syncSettings, { signal });
   repository.addEventListener("input", syncSettings, { signal });
+  wireTabs(root, signal);
+  wireSwitchRows(root, signal);
   const signaturePanel = wireSignaturePanel(root, settings, changed, signal);
+  const safetyPanel = wireSafetyPanel(root, settings, changed, signal);
   recheckBtn.addEventListener("click", async () => {
     recheckBtn.disabled = true;
     recheckBtn.textContent = "\u68C0\u6D4B\u4E2D\u2026";
@@ -940,6 +1201,7 @@ function buildPopupDom(settings, initialHealth, changed, recheck) {
     if (disposed) return;
     applyHealthBadge(root, guide, health, userToggledGuide || guide.contains(document.activeElement));
     signaturePanel.updateHealth(health);
+    safetyPanel.updateHealth(health);
   };
   updateHealth(initialHealth);
   return {

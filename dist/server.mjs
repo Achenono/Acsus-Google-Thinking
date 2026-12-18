@@ -52,7 +52,7 @@ function validReplayDepth(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= -1;
 }
 var LOG_LEVELS = ["debug", "info", "warn", "error"];
-var VERSION = true ? "0.1.2" : "0.1.2";
+var VERSION = true ? "0.1.3" : "0.1.3";
 function defaultSettings(development = false) {
   return {
     enabled: true,
@@ -61,6 +61,10 @@ function defaultSettings(development = false) {
     maxRetries: 1,
     signatureReplayDepth: DEFAULT_SIGNATURE_REPLAY_DEPTH,
     logRequestBody: true,
+    safetyBaseOff: true,
+    safetyJailbreakOff: true,
+    disableCivicAnswers: true,
+    disableUpstreamStore: true,
     log: { enabled: true, level: development ? "info" : "warn", modules: "*" },
     repositoryUrl: ""
   };
@@ -75,6 +79,10 @@ function normalizeControls(value) {
     maxRetries: value.maxRetries === 0 || value.maxRetries === 2 ? value.maxRetries : 1,
     signatureReplayDepth: validReplayDepth(value.signatureReplayDepth) ? value.signatureReplayDepth : DEFAULT_SIGNATURE_REPLAY_DEPTH,
     logRequestBody: value.logRequestBody !== false,
+    safetyBaseOff: value.safetyBaseOff !== false,
+    safetyJailbreakOff: value.safetyJailbreakOff !== false,
+    disableCivicAnswers: value.disableCivicAnswers !== false,
+    disableUpstreamStore: value.disableUpstreamStore !== false,
     log: {
       enabled: log.enabled !== false,
       level,
@@ -145,13 +153,14 @@ async function loadHost(root = findHostRoot()) {
 
 // src/server/errors.ts
 var AgtError = class extends Error {
-  constructor(status, code, message, retryable = false, thinkingUnsupported = false, signatureUnsupported = false) {
+  constructor(status, code, message, retryable = false, thinkingUnsupported = false, signatureUnsupported = false, envelopeUnsupported = false) {
     super(message);
     this.status = status;
     this.code = code;
     this.retryable = retryable;
     this.thinkingUnsupported = thinkingUnsupported;
     this.signatureUnsupported = signatureUnsupported;
+    this.envelopeUnsupported = envelopeUnsupported;
     this.name = "AgtError";
   }
 };
@@ -177,15 +186,17 @@ function upstreamError(status, text) {
   const parameterError = status === 400 && !hasSafety && !nested?.blockReason;
   const thinking = parameterError && /thinkingLevel|thinking_level|thinkingConfig|thinking_config/i.test(text);
   const signature = parameterError && /\b(?:thoughtSignature|thought_signature)\b/i.test(text);
-  const code = signature ? "SIGNATURE_UNSUPPORTED" : thinking ? "THINKING_UNSUPPORTED" : `UPSTREAM_HTTP_${status}`;
-  const message = signature ? "\u8BE5\u6A21\u578B\u62D2\u7EDD\u4E86\u5386\u53F2\u601D\u8003\u7B7E\u540D\uFF1B\u81EA\u52A8\u79FB\u9664\u673A\u4F1A\u5DF2\u7528\u5B8C\u6216\u8BF7\u6C42\u6CA1\u6709\u53EF\u79FB\u9664\u7684\u7B7E\u540D\u3002" : thinking ? "\u8BE5\u6A21\u578B\u62D2\u7EDD\u4E86\u601D\u8003\u6863\u4F4D\uFF1B\u81EA\u52A8\u964D\u7EA7\u673A\u4F1A\u5DF2\u7528\u5B8C\u6216\u6CA1\u6709\u53EF\u964D\u7EA7\u6863\u4F4D\u3002" : MESSAGES[status] ?? `Google \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${status}\uFF09\u3002`;
+  const envelope = parameterError && /(?:HARM_CATEGORY_JAILBREAK|enableEnhancedCivicAnswers|enable_enhanced_civic_answers|(?:unknown|invalid|unrecognized|unsupported|unexpected|extra)[^"'\n]{0,40}["'`\s.]store\b|["'.]store["'])/i.test(text);
+  const code = signature ? "SIGNATURE_UNSUPPORTED" : thinking ? "THINKING_UNSUPPORTED" : envelope ? "ENVELOPE_UNSUPPORTED" : `UPSTREAM_HTTP_${status}`;
+  const message = signature ? "\u8BE5\u6A21\u578B\u62D2\u7EDD\u4E86\u5386\u53F2\u601D\u8003\u7B7E\u540D\uFF1B\u81EA\u52A8\u79FB\u9664\u673A\u4F1A\u5DF2\u7528\u5B8C\u6216\u8BF7\u6C42\u6CA1\u6709\u53EF\u79FB\u9664\u7684\u7B7E\u540D\u3002" : thinking ? "\u8BE5\u6A21\u578B\u62D2\u7EDD\u4E86\u601D\u8003\u6863\u4F4D\uFF1B\u81EA\u52A8\u964D\u7EA7\u673A\u4F1A\u5DF2\u7528\u5B8C\u6216\u6CA1\u6709\u53EF\u964D\u7EA7\u6863\u4F4D\u3002" : envelope ? "\u4E0A\u6E38\u62D2\u7EDD\u4E86\u6269\u5C55\u8FC7\u6EE4\u6216\u9690\u79C1\u53C2\u6570\uFF1B\u81EA\u52A8\u5265\u79BB\u673A\u4F1A\u5DF2\u7528\u5B8C\u6216\u8BF7\u6C42\u672A\u643A\u5E26\u76F8\u5173\u5B57\u6BB5\u3002" : MESSAGES[status] ?? `Google \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${status}\uFF09\u3002`;
   return new AgtError(
     status >= 400 ? status : 502,
     code,
     message,
     GATEWAY.has(status) && !hasSafety && !nested?.blockReason,
     thinking,
-    signature
+    signature,
+    envelope
   );
 }
 function isConnectionReset(error, depth = 0) {
@@ -193,9 +204,9 @@ function isConnectionReset(error, depth = 0) {
   if (typeof error.code === "string" && ["ECONNRESET", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE", "UND_ERR_SOCKET"].includes(error.code)) return true;
   return isConnectionReset(error.cause, depth + 1);
 }
-function publicError(error, attempts = 1, downgrades = 0, signatureFallbacks = 0) {
+function publicError(error, attempts = 1, downgrades = 0, signatureFallbacks = 0, envelopeFallbacks = 0) {
   return {
-    error: { message: error.message, code: error.code, attempts, downgrades, signatureFallbacks },
+    error: { message: error.message, code: error.code, attempts, downgrades, signatureFallbacks, envelopeFallbacks },
     message: error.message
   };
 }
@@ -406,6 +417,47 @@ function replayGoogleHistory(prompt, request, host, names, sources) {
 }
 
 // src/server/google-body.ts
+var JAILBREAK_CATEGORY = "HARM_CATEGORY_JAILBREAK";
+function buildSafetySettings(host, source, controls) {
+  const result = [];
+  const seen = /* @__PURE__ */ new Set();
+  const append = (item) => {
+    const category = typeof item.category === "string" ? item.category : "";
+    if (category && seen.has(category)) return;
+    if (category) seen.add(category);
+    result.push({ ...item });
+  };
+  if (controls.safetyBaseOff) {
+    for (const item of host.safety) append(item);
+    if (source === "vertexai") {
+      for (const item of host.vertexSafety) {
+        if (item.category !== JAILBREAK_CATEGORY) append(item);
+      }
+    }
+  }
+  if (controls.safetyJailbreakOff) append({ category: JAILBREAK_CATEGORY, threshold: "OFF" });
+  return result;
+}
+function stripSafetyEnvelope(body) {
+  let changed = false;
+  if (Array.isArray(body.safetySettings)) {
+    const filtered = body.safetySettings.filter((item) => !(isObject(item) && item.category === JAILBREAK_CATEGORY));
+    if (filtered.length !== body.safetySettings.length) {
+      if (filtered.length) body.safetySettings = filtered;
+      else delete body.safetySettings;
+      changed = true;
+    }
+  }
+  if (isObject(body.generationConfig) && Object.hasOwn(body.generationConfig, "enableEnhancedCivicAnswers")) {
+    delete body.generationConfig.enableEnhancedCivicAnswers;
+    changed = true;
+  }
+  if (Object.hasOwn(body, "store")) {
+    delete body.store;
+    changed = true;
+  }
+  return changed;
+}
 function buildGoogleBody(input, host, controls, observeFloor) {
   const request = structuredClone(input.body);
   delete request._agt;
@@ -447,13 +499,16 @@ function buildGoogleBody(input, host, controls, observeFloor) {
       request.chat_completion_source === "vertexai"
     );
   }
+  if (controls.disableCivicAnswers) generation.enableEnhancedCivicAnswers = false;
+  const safetySettings = buildSafetySettings(host, request.chat_completion_source, controls);
   const body = {
     contents: prompt.contents,
-    safetySettings: [...host.safety, ...request.chat_completion_source === "vertexai" ? host.vertexSafety : []],
+    ...safetySettings.length ? { safetySettings } : {},
     generationConfig: generation,
     ...buildTools(request)
   };
   if (system && prompt.system_instruction.parts.length) body.systemInstruction = prompt.system_instruction;
+  if (controls.disableUpstreamStore) body.store = false;
   return body;
 }
 
@@ -686,9 +741,9 @@ function downgrade(plan) {
   generation.thinkingConfig = replacement;
   return true;
 }
-function reportFailure(response, error, attempts, downgrades, signatureFallbacks) {
+function reportFailure(response, error, attempts, downgrades, signatureFallbacks, envelopeFallbacks) {
   if (response.destroyed || response.writableEnded) return;
-  const payload = publicError(error, attempts, downgrades, signatureFallbacks);
+  const payload = publicError(error, attempts, downgrades, signatureFallbacks, envelopeFallbacks);
   if (!response.headersSent) response.status(error.status).json(payload);
   else response.end(`event: error
 data: ${JSON.stringify(payload)}
@@ -700,6 +755,7 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
   let retries = 0;
   let downgrades = 0;
   let signatureFallbacks = 0;
+  let envelopeFallbacks = 0;
   let attempts = 0;
   while (!signal.aborted) {
     let upstream = null;
@@ -719,7 +775,7 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
       if (upstream.status !== 200) throw upstreamError(upstream.status, await readLimitedText(upstream.body, 65536));
       response.setHeader("X-AGT-Attempts", String(attempts));
       const usage = plan.stream ? await transferStream(upstream, response, signal) : await transferJson(upstream, response);
-      logger.info("\u751F\u6210\u8F6C\u53D1\u5B8C\u6210\u3002", { attempts, retries, downgrades, signatureFallbacks });
+      logger.info("\u751F\u6210\u8F6C\u53D1\u5B8C\u6210\u3002", { attempts, retries, downgrades, signatureFallbacks, envelopeFallbacks });
       return { usage, stripped: signatureFallbacks > 0 };
     } catch (caught) {
       if (signal.aborted || response.destroyed) return;
@@ -734,6 +790,11 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
         logger.warn("\u4E0A\u6E38\u62D2\u7EDD\u5386\u53F2\u601D\u8003\u7B7E\u540D\uFF0C\u79FB\u9664\u5206\u6BB5\u7B7E\u540D\u540E\u91CD\u53D1\u4E00\u6B21\u3002", { attempts, signatureFallbacks });
         continue;
       }
+      if (!response.headersSent && error.envelopeUnsupported && !envelopeFallbacks && stripSafetyEnvelope(plan.body)) {
+        envelopeFallbacks++;
+        logger.warn("\u4E0A\u6E38\u62D2\u7EDD\u6269\u5C55\u8FC7\u6EE4\u6216\u9690\u79C1\u53C2\u6570\uFF0C\u5265\u79BB\u5916\u5C42\u6269\u5C55\u5B57\u6BB5\u540E\u91CD\u53D1\u4E00\u6B21\u3002", { attempts, envelopeFallbacks });
+        continue;
+      }
       if (!response.headersSent && error.retryable && retries < controls.maxRetries) {
         retries++;
         logger.warn("\u9996\u4E2A\u4E8B\u4EF6\u5C1A\u672A\u53D1\u51FA\uFF0C\u6309\u8BBE\u7F6E\u91CD\u8BD5\u3002", { status: error.status, retries });
@@ -745,8 +806,8 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
         }
         continue;
       }
-      logger.warn("\u751F\u6210\u5931\u8D25\u3002", { status: error.status, attempts, retries, downgrades, signatureFallbacks });
-      reportFailure(response, error, attempts, downgrades, signatureFallbacks);
+      logger.warn("\u751F\u6210\u5931\u8D25\u3002", { status: error.status, attempts, retries, downgrades, signatureFallbacks, envelopeFallbacks });
+      reportFailure(response, error, attempts, downgrades, signatureFallbacks, envelopeFallbacks);
       return;
     } finally {
       upstream?.body?.destroy();
@@ -827,13 +888,24 @@ function createSignatureStats(maxRecords = 512, maxUsers = 32) {
 }
 
 // src/server/routes.ts
-var CONTROL_KEYS = /* @__PURE__ */ new Set(["forceAllModels", "exclusions", "maxRetries", "signatureReplayDepth", "logRequestBody", "log"]);
+var CONTROL_KEYS = /* @__PURE__ */ new Set([
+  "forceAllModels",
+  "exclusions",
+  "maxRetries",
+  "signatureReplayDepth",
+  "logRequestBody",
+  "safetyBaseOff",
+  "safetyJailbreakOff",
+  "disableCivicAnswers",
+  "disableUpstreamStore",
+  "log"
+]);
 var LOG_KEYS = /* @__PURE__ */ new Set(["enabled", "level", "modules"]);
 function validLog(value) {
   return isObject(value) && Object.keys(value).every((key) => LOG_KEYS.has(key)) && (value.enabled === void 0 || typeof value.enabled === "boolean") && (value.level === void 0 || LOG_LEVELS.some((level) => level === value.level)) && (value.modules === void 0 || value.modules === "*" || Array.isArray(value.modules) && value.modules.length <= MAX_LOG_MODULES && value.modules.every((item) => typeof item === "string"));
 }
 function validControls(value) {
-  return isObject(value) && Object.keys(value).every((key) => CONTROL_KEYS.has(key)) && (value.forceAllModels === void 0 || typeof value.forceAllModels === "boolean") && (value.logRequestBody === void 0 || typeof value.logRequestBody === "boolean") && (value.signatureReplayDepth === void 0 || validReplayDepth(value.signatureReplayDepth)) && (value.maxRetries === void 0 || value.maxRetries === 0 || value.maxRetries === 1 || value.maxRetries === 2) && (value.exclusions === void 0 || Array.isArray(value.exclusions) && value.exclusions.length <= MAX_EXCLUSIONS && value.exclusions.every((item) => typeof item === "string" && item.length <= MAX_EXCLUSION_LENGTH)) && (value.log === void 0 || validLog(value.log));
+  return isObject(value) && Object.keys(value).every((key) => CONTROL_KEYS.has(key)) && (value.forceAllModels === void 0 || typeof value.forceAllModels === "boolean") && (value.logRequestBody === void 0 || typeof value.logRequestBody === "boolean") && (value.safetyBaseOff === void 0 || typeof value.safetyBaseOff === "boolean") && (value.safetyJailbreakOff === void 0 || typeof value.safetyJailbreakOff === "boolean") && (value.disableCivicAnswers === void 0 || typeof value.disableCivicAnswers === "boolean") && (value.disableUpstreamStore === void 0 || typeof value.disableUpstreamStore === "boolean") && (value.signatureReplayDepth === void 0 || validReplayDepth(value.signatureReplayDepth)) && (value.maxRetries === void 0 || value.maxRetries === 0 || value.maxRetries === 1 || value.maxRetries === 2) && (value.exclusions === void 0 || Array.isArray(value.exclusions) && value.exclusions.length <= MAX_EXCLUSIONS && value.exclusions.every((item) => typeof item === "string" && item.length <= MAX_EXCLUSION_LENGTH)) && (value.log === void 0 || validLog(value.log));
 }
 function requestControls(request, body) {
   const values = request.headersDistinct[CONTROLS_HEADER.toLowerCase()];
@@ -867,6 +939,7 @@ function registerRoutes(router, host, active, retryBaseMs = 1e3) {
       ready: Boolean(host),
       controlsHeader: true,
       signatureReplay: true,
+      safetyEnvelope: true,
       textSignaturesEnabled: Boolean(host?.getConfigValue("gemini.thoughtSignatures", true, "boolean")),
       signatureStats: stats.latest(directories(request)?.root),
       message: host ? "\u540E\u53F0\u63D2\u4EF6\u5DF2\u5C31\u7EEA\u3002" : "\u5BBF\u4E3B\u63A5\u53E3\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u67E5\u770B\u7EC8\u7AEF\u4E2D\u7684\u63D2\u4EF6\u542F\u52A8\u63D0\u793A\u3002"

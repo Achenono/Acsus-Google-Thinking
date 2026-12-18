@@ -1,8 +1,8 @@
 # Acsus-Google-Thinking
 
-**Google 思考透传 · v0.1.2**
+**Google 思考透传 · v0.1.3**
 
-让自定义 Google 文本模型沿用酒馆的“显示思考”和“思考强度”，并为网关超时、内容拦截提供清楚的错误提示。
+让自定义 Google 文本模型沿用酒馆的“显示思考”和“思考强度”，提供外层过滤与请求隐私显式开关，并为网关超时、内容拦截提供清楚的错误提示。
 
 ## 第一次安装
 
@@ -11,7 +11,7 @@
 1. 在酒馆“扩展”里选择“安装扩展”，粘贴 `https://github.com/Achenono/Acsus-Google-Thinking`。
 2. 刷新页面，在 API 连接面板 `Google Model` 标题右侧（Custom Models 编辑按钮旁）点击大脑图标按钮，打开“Google 思考透传”弹窗。
 3. 展开“后台激活命令”，复制对应的手机 Termux 或电脑 PowerShell 命令，到**启动这份酒馆的终端**运行。先进入 SillyTavern 根目录。
-4. 重启酒馆，在弹窗点击“检测”，看到“已连接 0.1.2”即可。
+4. 重启酒馆，在弹窗点击“检测”，看到“已连接 0.1.3”即可。
 
 朋友安装的是已构建的运行文件，无需为本插件执行 `npm install` 或 `npm run build`。激活程序使用酒馆已经安装的 YAML 依赖；服务端使用酒馆自己的 Google 转换和鉴权函数。
 
@@ -48,11 +48,17 @@ sh './public/scripts/extensions/third-party/Acsus-Google-Thinking/install-server
 
 模型名仍在 Custom Models（自定义模型）填写，连接源选择 Google AI Studio 或 Vertex AI。显示思考和强度继续使用酒馆原生设置，点击 `Google Model` 右侧的大脑图标按钮即可打开极简设置弹窗：
 
-- **启用思考透传**：默认勾选；取消勾选后恢复走酒馆原生发送。
-- **终端打印发送内容（世界书/提示词）** 默认勾选。在启动酒馆的终端查看 AGT 转发给 Google 的正文。取消后 AGT 停止打印这些正文，设置按酒馆用户保存。
-- **默认支持范围**：自动匹配 `gemini-2.5-flash/pro` 系列与 `gemini-3` 至未来更高代际的任意后缀（如 `gemini-4-carbon`、`gemini-4-argon`、`gemini-4-hydrogen` 等），并自动跳过图像、TTS（语音合成）、嵌入、`gemma` 等非文本思考型号。实际模型可用性取决于 Google 或所用代理。
+- **启用思考透传**：默认开启；关闭后恢复走酒馆原生发送。
+- **终端打印发送内容（世界书/提示词）**：默认开启。在启动酒馆的终端查看 AGT 转发给 Google 的正文；关闭后停止打印这些正文，设置按酒馆用户保存。
+- **默认支持范围**：自动匹配 `gemini-2.5-flash/pro` 系列与 `gemini-3` 至未来更高代际的任意后缀（如 `gemini-4-carbon`、`gemini-4-pro`、`gemini-4-hydrogen` 等），并自动跳过图像、TTS（语音合成）、嵌入、`gemma` 等非文本思考型号。实际模型可用性取决于 Google 或所用代理。
 - **超时自动重试**：默认最多重试 1 次，可选 0、1、2 次。只处理首个事件发出前的 502、503、504、524 和规定的连接重置；等待间隔为 1 秒、2 秒。重试就是重新提交上游请求。
 - **思考签名保留楼数**：默认只发送最近 1 楼带文本签名的 AI 回复。可选 0 楼（不发）、2、3、5 楼、全部或自定义（最多 4 位数字）。只影响发出的副本，聊天记录和历史正文照常保留。工具调用签名不占楼数。
+- **外层过滤与请求隐私**：默认全部开启，可在弹窗通过 4 个独立滑块随时切换，并可展开查看实时请求参数 JSON 预览：
+  - 关闭常规 5 类内容过滤（`HARASSMENT`、`HATE_SPEECH`、`SEXUALLY_EXPLICIT`、`DANGEROUS_CONTENT`、`CIVIC_INTEGRITY` 设为 `OFF`）；
+  - 关闭越狱特征误拦（全渠道追加 `HARM_CATEGORY_JAILBREAK: OFF`）；
+  - 关闭公共议题增强说教（`generationConfig.enableEnhancedCivicAnswers: false`）；
+  - 禁止上游留存单次请求日志（顶层 `store: false`）。
+  - 以上设置仅控制 API 外层过滤与数据留存参数，不改变模型底层安全红线。若个别上游或代理不支持扩展字段并在首包前返回相关 HTTP 400，后台会自动剥离扩展字段（保留常规 5 类过滤设置）并重发一次；连接旧版后台时则自动隐藏新字段，升级并重启后台后完整生效。
 
 设置按当前酒馆用户保存。关闭扩展、刷新页面或其他包装层后加载时，AGT 会安全管理自己的 `fetch` 包装。与 Acsus-Google-Prefill 同时使用时，Prefill 保持外层，续写前缀只处理一次。
 
