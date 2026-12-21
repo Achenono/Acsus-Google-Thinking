@@ -99,7 +99,7 @@ function createLogger(module, getConfig = () => DEFAULT) {
 
 // src/shared/model-policy.ts
 var NON_TEXT = /(?:-image|imagen|-tts|embedding|aqa|learnlm|gemma)/i;
-var TEXT_REASONING = /^(?:gemini-2\.5-(?:flash|pro)|gemini-(?:[3-9]|\d{2,}))/i;
+var TEXT_REASONING = /^(?:gemini-2\.5-(?:flash|pro)|gemini-helium(?:-|$)|gemini-(?:[3-9]|\d{2,}))/i;
 function acceptsModel(model, controls) {
   if (NON_TEXT.test(model)) return false;
   if (controls.exclusions.some((word) => word && model.toLowerCase().includes(word.toLowerCase()))) return false;

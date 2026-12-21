@@ -52,7 +52,7 @@ function validReplayDepth(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= -1;
 }
 var LOG_LEVELS = ["debug", "info", "warn", "error"];
-var VERSION = true ? "0.1.3" : "0.1.3";
+var VERSION = true ? "0.1.4" : "0.1.3";
 function defaultSettings(development = false) {
   return {
     enabled: true,
@@ -96,6 +96,137 @@ import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+// src/server/additional-parameters.ts
+var UNSAFE_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var RESERVED_HEADERS = /^(authorization|proxy-authorization|x-api-key|api-key|x-goog-api-key|cookie|set-cookie|host|content-length)$/i;
+function isPlainObject(value) {
+  if (!isObject(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+function parseYamlSafe(input, parseYaml) {
+  if (typeof input !== "string" || !input.trim()) return void 0;
+  try {
+    return parseYaml(input);
+  } catch {
+    return void 0;
+  }
+}
+function collectPlainObjects(parsed) {
+  if (isPlainObject(parsed)) return [parsed];
+  if (Array.isArray(parsed)) return parsed.filter(isPlainObject);
+  return [];
+}
+function deepMerge(target, source) {
+  for (const [key, value] of Object.entries(source)) {
+    if (UNSAFE_KEYS.has(key)) continue;
+    const existing = target[key];
+    if (isPlainObject(existing) && isPlainObject(value)) {
+      deepMerge(existing, value);
+    } else if (isPlainObject(value)) {
+      const copy = {};
+      deepMerge(copy, value);
+      target[key] = copy;
+    } else {
+      target[key] = structuredClone(value);
+    }
+  }
+}
+function extractExcludePaths(parsed) {
+  if (typeof parsed === "string") return parsed.trim() ? [parsed.trim()] : [];
+  if (Array.isArray(parsed)) {
+    return parsed.filter((item) => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
+  }
+  if (isPlainObject(parsed)) return Object.keys(parsed);
+  return [];
+}
+function deletePath(target, path2) {
+  if (!path2) return;
+  if (!UNSAFE_KEYS.has(path2) && Object.hasOwn(target, path2)) {
+    delete target[path2];
+    return;
+  }
+  const segments = path2.split(".");
+  if (segments.some((segment) => !segment || UNSAFE_KEYS.has(segment))) return;
+  let cursor = target;
+  for (let index = 0; index < segments.length - 1; index++) {
+    const key = segments[index];
+    if (isPlainObject(cursor)) {
+      if (!Object.hasOwn(cursor, key)) return;
+      cursor = cursor[key];
+    } else if (Array.isArray(cursor) && /^\d+$/.test(key)) {
+      const itemIndex = Number(key);
+      if (itemIndex < 0 || itemIndex >= cursor.length) return;
+      cursor = cursor[itemIndex];
+    } else {
+      return;
+    }
+  }
+  const last = segments[segments.length - 1];
+  if (isPlainObject(cursor)) {
+    if (Object.hasOwn(cursor, last)) delete cursor[last];
+  } else if (Array.isArray(cursor) && /^\d+$/.test(last)) {
+    const itemIndex = Number(last);
+    if (itemIndex >= 0 && itemIndex < cursor.length) cursor.splice(itemIndex, 1);
+  }
+}
+function createNativeAdditionalParameters(module) {
+  const getParams = module.getAdditionalParameters;
+  const applyBodyParams = module.applyAdditionalBodyParameters;
+  const getHeaders = module.getAdditionalHeaders;
+  if (typeof getParams !== "function" || typeof applyBodyParams !== "function" || typeof getHeaders !== "function") {
+    return null;
+  }
+  const readParams = getParams;
+  const applyParams = applyBodyParams;
+  const readHeaders = getHeaders;
+  return {
+    applyBody(body, requestBody) {
+      const applied = applyParams(body, readParams(requestBody));
+      return isObject(applied) ? applied : body;
+    },
+    headers(requestBody) {
+      const raw = readHeaders(readParams(requestBody));
+      const result = {};
+      if (isObject(raw)) {
+        for (const [key, value] of Object.entries(raw)) {
+          if (typeof value === "string") result[key] = value;
+        }
+      }
+      return result;
+    }
+  };
+}
+function createFallbackAdditionalParameters(parseYaml) {
+  return {
+    applyBody(body, requestBody) {
+      const raw = isObject(requestBody.additional_parameters) ? requestBody.additional_parameters : {};
+      for (const entry of collectPlainObjects(parseYamlSafe(raw.include_body, parseYaml))) {
+        deepMerge(body, entry);
+      }
+      for (const path2 of extractExcludePaths(parseYamlSafe(raw.exclude_body, parseYaml))) {
+        deletePath(body, path2);
+      }
+      return body;
+    },
+    headers(requestBody) {
+      const raw = isObject(requestBody.additional_parameters) ? requestBody.additional_parameters : {};
+      const result = {};
+      for (const entry of collectPlainObjects(parseYamlSafe(raw.include_headers, parseYaml))) {
+        for (const [key, value] of Object.entries(entry)) {
+          const name = key.trim();
+          if (!name || UNSAFE_KEYS.has(name) || RESERVED_HEADERS.test(name)) continue;
+          if (value === null || value === void 0 || typeof value === "object") continue;
+          result[name] = String(value);
+        }
+      }
+      return result;
+    }
+  };
+}
+
+// src/server/host-adapter.ts
 function callable(module, name) {
   if (typeof module[name] !== "function") throw new Error(`Host export unavailable: ${name}`);
   return module[name];
@@ -121,16 +252,27 @@ function findHostRoot(start = process.cwd()) {
   }
   throw new Error("SillyTavern host directory not found");
 }
+async function loadAdditionalParameters(resolve, requireHost) {
+  const nativePath = resolve("src/additional-parameters.js");
+  if (existsSync(nativePath)) {
+    const nativeApi = createNativeAdditionalParameters(await namespace(nativePath));
+    if (nativeApi) return nativeApi;
+  }
+  const yamlModule = await namespace(requireHost.resolve("yaml"));
+  const parseSource = typeof yamlModule.parse === "function" ? yamlModule : isObject(yamlModule.default) ? yamlModule.default : yamlModule;
+  return createFallbackAdditionalParameters(callable(parseSource, "parse"));
+}
 async function loadHost(root = findHostRoot()) {
   const resolve = (relative) => path.join(root, relative);
   const requireHost = createRequire(resolve("package.json"));
-  const [prompt, secrets, google, constants, util, transport] = await Promise.all([
+  const [prompt, secrets, google, constants, util, transport, additionalParameters] = await Promise.all([
     namespace(resolve("src/prompt-converters.js")),
     namespace(resolve("src/endpoints/secrets.js")),
     namespace(resolve("src/endpoints/google.js")),
     namespace(resolve("src/constants.js")),
     namespace(resolve("src/util.js")),
-    namespace(requireHost.resolve("node-fetch"))
+    namespace(requireHost.resolve("node-fetch")),
+    loadAdditionalParameters(resolve, requireHost)
   ]);
   const keys = secrets.SECRET_KEYS;
   if (!isObject(keys) || typeof keys.MAKERSUITE !== "string" || typeof keys.VERTEXAI_SERVICE_ACCOUNT !== "string") throw new Error("Invalid host secret contract");
@@ -147,6 +289,7 @@ async function loadHost(root = findHostRoot()) {
     secretKeys: { makersuite: keys.MAKERSUITE, vertexServiceAccount: keys.VERTEXAI_SERVICE_ACCOUNT },
     safety: objectArray(constants.GEMINI_SAFETY),
     vertexSafety: objectArray(constants.VERTEX_SAFETY),
+    additionalParameters,
     fetch: callable(transport, "default")
   };
 }
@@ -213,12 +356,44 @@ function publicError(error, attempts = 1, downgrades = 0, signatureFallbacks = 0
 
 // src/shared/model-policy.ts
 var NON_TEXT = /(?:-image|imagen|-tts|embedding|aqa|learnlm|gemma)/i;
-var TEXT_REASONING = /^(?:gemini-2\.5-(?:flash|pro)|gemini-(?:[3-9]|\d{2,}))/i;
-var LEVELS = { min: "minimal", low: "low", medium: "medium", high: "high", max: "high" };
+var TEXT_REASONING = /^(?:gemini-2\.5-(?:flash|pro)|gemini-helium(?:-|$)|gemini-(?:[3-9]|\d{2,}))/i;
+var GEMINI_4_OR_HIGHER = /^(?:gemini-helium(?:-|$)|gemini-(?:[4-9]|\d{2,}))/i;
+var XHIGH_THINKING = /^(?:gemini-helium(?:-|$)|gemini-4-(?:neon|hydrogen|helium)(?:-|$))/i;
+var NO_MINIMAL_THINKING = /^(?:gemini-4(?:$|-(?!helium(?:-|$)))|gemini-3\.[78]-flash)/i;
+var NO_SAMPLING_PARAMS = /^(?:gemini-helium(?:-|$)|gemini-4(?:-|$)|gemini-3\.[678]-flash|gemini-3\.5-flash-lite)/i;
+var UPPER_LEVELS = {
+  minimal: "MINIMAL",
+  low: "LOW",
+  medium: "MEDIUM",
+  high: "HIGH",
+  xhigh: "XHIGH"
+};
+function isGemini4OrHigher(model) {
+  return GEMINI_4_OR_HIGHER.test(model);
+}
+function supportsXHighThinking(model) {
+  return XHIGH_THINKING.test(model);
+}
+function disablesMinimalThinking(model) {
+  return NO_MINIMAL_THINKING.test(model);
+}
+function disablesSamplingParams(model) {
+  return NO_SAMPLING_PARAMS.test(model);
+}
 function acceptsModel(model, controls) {
   if (NON_TEXT.test(model)) return false;
   if (controls.exclusions.some((word) => word && model.toLowerCase().includes(word.toLowerCase()))) return false;
   return controls.forceAllModels || TEXT_REASONING.test(model);
+}
+function resolveThinkingLevel(model, effort) {
+  let level = null;
+  if (effort === "min") level = disablesMinimalThinking(model) ? "low" : "minimal";
+  else if (effort === "low") level = "low";
+  else if (effort === "medium") level = "medium";
+  else if (effort === "high") level = "high";
+  else if (effort === "max") level = supportsXHighThinking(model) ? "xhigh" : "high";
+  if (!level) return null;
+  return isGemini4OrHigher(model) ? UPPER_LEVELS[level] : level;
 }
 function createThinkingConfig(model, effort, include, maxTokens, budget, vertex = false) {
   const config = { includeThoughts: include };
@@ -226,14 +401,27 @@ function createThinkingConfig(model, effort, include, maxTokens, budget, vertex 
     const value = budget(maxTokens, typeof effort === "string" && effort ? effort : "auto", model);
     if (typeof value === "number" && Number.isInteger(value)) config.thinkingBudget = value;
     if (vertex && value === 0) config.includeThoughts = false;
-  } else if (typeof effort === "string" && Object.hasOwn(LEVELS, effort)) {
-    config.thinkingLevel = LEVELS[effort];
+  } else if (typeof effort === "string") {
+    const level = resolveThinkingLevel(model, effort);
+    if (level) config.thinkingLevel = level;
   }
   return config;
 }
 function downgradeThinking(config) {
   if (!config.thinkingLevel) return null;
-  return config.thinkingLevel === "minimal" ? { includeThoughts: config.includeThoughts, thinkingLevel: "low" } : { includeThoughts: config.includeThoughts };
+  const upper = config.thinkingLevel === config.thinkingLevel.toUpperCase();
+  switch (config.thinkingLevel.toLowerCase()) {
+    case "xhigh":
+      return { includeThoughts: config.includeThoughts, thinkingLevel: upper ? "HIGH" : "high" };
+    case "minimal":
+      return { includeThoughts: config.includeThoughts, thinkingLevel: upper ? "LOW" : "low" };
+    case "low":
+    case "medium":
+    case "high":
+      return { includeThoughts: config.includeThoughts };
+    default:
+      return null;
+  }
 }
 
 // src/server/tools.ts
@@ -418,6 +606,7 @@ function replayGoogleHistory(prompt, request, host, names, sources) {
 
 // src/server/google-body.ts
 var JAILBREAK_CATEGORY = "HARM_CATEGORY_JAILBREAK";
+var CARBON_ARGON_MODEL = /^gemini-4-(?:carbon|argon)(?:-|$)/i;
 function buildSafetySettings(host, source, controls) {
   const result = [];
   const seen = /* @__PURE__ */ new Set();
@@ -458,6 +647,39 @@ function stripSafetyEnvelope(body) {
   }
   return changed;
 }
+function buildGenerationConfig(request, schema, host, controls, supported) {
+  const generation = {
+    stopSequences: request.stop,
+    candidateCount: 1,
+    maxOutputTokens: request.max_tokens,
+    temperature: request.temperature,
+    topP: request.top_p,
+    topK: request.top_k || void 0,
+    responseMimeType: request.responseMimeType ?? (request.json_schema ? "application/json" : void 0),
+    responseSchema: request.responseSchema ?? schema.value,
+    seed: request.seed
+  };
+  if (!Array.isArray(request.stop) || !request.stop.length) delete generation.stopSequences;
+  if (disablesSamplingParams(request.model)) {
+    for (const key of ["temperature", "topP", "topK", "candidateCount"]) delete generation[key];
+  }
+  if (CARBON_ARGON_MODEL.test(request.model) && typeof generation.maxOutputTokens === "number") {
+    const maxLimit = Boolean(request.stream) ? 65536 : 32768;
+    if (generation.maxOutputTokens > maxLimit) generation.maxOutputTokens = maxLimit;
+  }
+  if (supported) {
+    generation.thinkingConfig = createThinkingConfig(
+      request.model,
+      request.reasoning_effort,
+      Boolean(request.include_reasoning),
+      numberValue(request.max_tokens, 0),
+      host.calculateGoogleBudgetTokens,
+      request.chat_completion_source === "vertexai"
+    );
+  }
+  if (controls.disableCivicAnswers) generation.enableEnhancedCivicAnswers = false;
+  return generation;
+}
 function buildGoogleBody(input, host, controls, observeFloor) {
   const request = structuredClone(input.body);
   delete request._agt;
@@ -474,32 +696,7 @@ function buildGoogleBody(input, host, controls, observeFloor) {
     const enabled = host.getConfigValue("gemini.thoughtSignatures", true, "boolean");
     limitSignatureReplay(prompt.contents, enabled ? controls.signatureReplayDepth : 0, observeFloor);
   }
-  const generation = {
-    stopSequences: request.stop,
-    candidateCount: 1,
-    maxOutputTokens: request.max_tokens,
-    temperature: request.temperature,
-    topP: request.top_p,
-    topK: request.top_k || void 0,
-    responseMimeType: request.responseMimeType ?? (request.json_schema ? "application/json" : void 0),
-    responseSchema: request.responseSchema ?? schema.value,
-    seed: request.seed
-  };
-  if (!Array.isArray(request.stop) || !request.stop.length) delete generation.stopSequences;
-  if (/gemini-3\.[67]-flash|gemini-3\.5-flash-lite/.test(request.model)) {
-    for (const key of ["temperature", "topP", "topK", "candidateCount"]) delete generation[key];
-  }
-  if (supported) {
-    generation.thinkingConfig = createThinkingConfig(
-      request.model,
-      request.reasoning_effort,
-      Boolean(request.include_reasoning),
-      numberValue(request.max_tokens, 0),
-      host.calculateGoogleBudgetTokens,
-      request.chat_completion_source === "vertexai"
-    );
-  }
-  if (controls.disableCivicAnswers) generation.enableEnhancedCivicAnswers = false;
+  const generation = buildGenerationConfig(request, schema, host, controls, supported);
   const safetySettings = buildSafetySettings(host, request.chat_completion_source, controls);
   const body = {
     contents: prompt.contents,
@@ -509,7 +706,7 @@ function buildGoogleBody(input, host, controls, observeFloor) {
   };
   if (system && prompt.system_instruction.parts.length) body.systemInstruction = prompt.system_instruction;
   if (controls.disableUpstreamStore) body.store = false;
-  return body;
+  return host.additionalParameters ? host.additionalParameters.applyBody(body, request) : body;
 }
 
 // src/server/google-endpoint.ts
@@ -564,7 +761,8 @@ async function buildUpstreamPlan(request, host, controls, observeFloor) {
     const version = String(host.getConfigValue("gemini.apiVersion", "v1beta"));
     endpoint = { url: `${baseUrl(input.reverse_proxy, "https://generativelanguage.googleapis.com")}/${version}/models/${model}:${action}?key=${encodeURIComponent(key ?? "")}${stream ? "&alt=sse" : ""}`, headers: {} };
   }
-  return { ...endpoint, headers: { "Content-Type": "application/json", ...endpoint.headers }, body, stream };
+  const extraHeaders = host.additionalParameters ? host.additionalParameters.headers(input) : {};
+  return { ...endpoint, headers: { "Content-Type": "application/json", ...endpoint.headers, ...extraHeaders }, body, stream };
 }
 
 // src/server/generate.ts
@@ -731,11 +929,12 @@ async function transferJson(upstream, response) {
 }
 
 // src/server/generate.ts
+var THINKING_LEVELS = /* @__PURE__ */ new Set(["minimal", "low", "medium", "high", "xhigh"]);
 function downgrade(plan) {
   const generation = plan.body.generationConfig;
   if (!isObject(generation) || !isObject(generation.thinkingConfig)) return false;
   const current = generation.thinkingConfig;
-  if (typeof current.includeThoughts !== "boolean" || !["minimal", "low", "medium", "high"].includes(String(current.thinkingLevel))) return false;
+  if (typeof current.includeThoughts !== "boolean" || typeof current.thinkingLevel !== "string" || !THINKING_LEVELS.has(current.thinkingLevel.toLowerCase())) return false;
   const replacement = downgradeThinking(current);
   if (!replacement) return false;
   generation.thinkingConfig = replacement;
