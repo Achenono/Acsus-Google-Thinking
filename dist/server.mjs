@@ -52,7 +52,7 @@ function validReplayDepth(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= -1;
 }
 var LOG_LEVELS = ["debug", "info", "warn", "error"];
-var VERSION = true ? "0.1.4" : "0.1.3";
+var VERSION = true ? "0.1.5" : "0.1.5";
 function defaultSettings(development = false) {
   return {
     enabled: true,
@@ -60,11 +60,13 @@ function defaultSettings(development = false) {
     exclusions: [],
     maxRetries: 1,
     signatureReplayDepth: DEFAULT_SIGNATURE_REPLAY_DEPTH,
+    signatureReplayMode: "sliding",
     logRequestBody: true,
     safetyBaseOff: true,
     safetyJailbreakOff: true,
     disableCivicAnswers: true,
     disableUpstreamStore: true,
+    greenWorldInfoMacro: false,
     log: { enabled: true, level: development ? "info" : "warn", modules: "*" },
     repositoryUrl: ""
   };
@@ -78,6 +80,7 @@ function normalizeControls(value) {
     exclusions: Array.isArray(value.exclusions) ? value.exclusions.filter((item) => typeof item === "string").slice(0, MAX_EXCLUSIONS).map((item) => item.trim().toLowerCase().slice(0, MAX_EXCLUSION_LENGTH)).filter(Boolean) : [],
     maxRetries: value.maxRetries === 0 || value.maxRetries === 2 ? value.maxRetries : 1,
     signatureReplayDepth: validReplayDepth(value.signatureReplayDepth) ? value.signatureReplayDepth : DEFAULT_SIGNATURE_REPLAY_DEPTH,
+    signatureReplayMode: value.signatureReplayMode === "chunked" ? "chunked" : "sliding",
     logRequestBody: value.logRequestBody !== false,
     safetyBaseOff: value.safetyBaseOff !== false,
     safetyJailbreakOff: value.safetyJailbreakOff !== false,
@@ -483,21 +486,36 @@ function removeEmptyText(parts) {
     }
   }
 }
-function limitSignatureReplay(contents, depth = DEFAULT_SIGNATURE_REPLAY_DEPTH, observeFloor) {
-  let remaining = depth;
+function textSignature(part) {
+  if (part.functionCall || typeof part.text !== "string" || !part.text) return;
+  return typeof part.thoughtSignature === "string" ? part.thoughtSignature : void 0;
+}
+function activeBlockSize(contents, depth) {
+  let signedCount = 0;
+  for (const content of contents) {
+    if (content.role !== "model" || !Array.isArray(content.parts)) continue;
+    if (content.parts.some((part) => isObject(part) && textSignature(part))) signedCount++;
+  }
+  if (!signedCount) return 0;
+  const keepStart = Math.floor((signedCount - 1) / depth) * depth;
+  return signedCount - keepStart;
+}
+function limitSignatureReplay(contents, depth = DEFAULT_SIGNATURE_REPLAY_DEPTH, observeFloor, mode = "sliding") {
+  let remaining = mode === "chunked" && depth > 0 ? activeBlockSize(contents, depth) : depth;
   for (let index = contents.length - 1; index >= 0; index--) {
     const content = contents[index];
     if (!Array.isArray(content.parts)) continue;
     const signatures = /* @__PURE__ */ new Set();
     let hasEmptyText = false;
     for (const part of content.parts) {
-      if (!isObject(part) || part.functionCall || typeof part.text !== "string") continue;
-      if (part.text === "") {
+      if (!isObject(part)) continue;
+      if (!part.functionCall && part.text === "") {
         if (content.role === "model" || Object.hasOwn(part, "thoughtSignature")) hasEmptyText = true;
         continue;
       }
-      if (typeof part.thoughtSignature !== "string" || !part.thoughtSignature) continue;
-      if (content.role === "model") signatures.add(part.thoughtSignature);
+      const signature = textSignature(part);
+      if (!signature) continue;
+      if (content.role === "model") signatures.add(signature);
       if (remaining === 0 || content.role !== "model" && depth !== -1) delete part.thoughtSignature;
     }
     if (hasEmptyText) removeEmptyText(content.parts);
@@ -694,7 +712,7 @@ function buildGoogleBody(input, host, controls, observeFloor) {
   if (supported) {
     replayGoogleHistory(prompt, request, host, names, sources);
     const enabled = host.getConfigValue("gemini.thoughtSignatures", true, "boolean");
-    limitSignatureReplay(prompt.contents, enabled ? controls.signatureReplayDepth : 0, observeFloor);
+    limitSignatureReplay(prompt.contents, enabled ? controls.signatureReplayDepth : 0, observeFloor, controls.signatureReplayMode);
   }
   const generation = buildGenerationConfig(request, schema, host, controls, supported);
   const safetySettings = buildSafetySettings(host, request.chat_completion_source, controls);
@@ -767,6 +785,7 @@ async function buildUpstreamPlan(request, host, controls, observeFloor) {
 
 // src/server/generate.ts
 import { setTimeout as delay } from "node:timers/promises";
+import { inspect } from "node:util";
 
 // src/server/transfer.ts
 import { once } from "node:events";
@@ -783,7 +802,12 @@ function count(value) {
 function collectResponseUsage(data, usage) {
   for (const metadata of [data.usage_metadata, data.usageMetadata]) {
     if (!isObject(metadata)) continue;
-    usage.promptTokenCount = count(metadata.promptTokenCount) ?? count(metadata.prompt_token_count) ?? usage.promptTokenCount;
+    const prompt = count(metadata.promptTokenCount) ?? count(metadata.prompt_token_count);
+    const cached = count(metadata.cachedContentTokenCount) ?? count(metadata.cached_content_token_count);
+    usage.promptTokenCount = prompt ?? usage.promptTokenCount;
+    if (cached !== null) usage.cachedTokenCount = cached;
+    else if (prompt !== null) usage.cachedTokenCount ??= 0;
+    usage.candidatesTokenCount = count(metadata.candidatesTokenCount) ?? count(metadata.candidates_token_count) ?? usage.candidatesTokenCount;
     usage.thoughtsTokenCount = count(metadata.thoughtsTokenCount) ?? count(metadata.thoughts_token_count) ?? usage.thoughtsTokenCount;
   }
   if (!Array.isArray(data.candidates) || usage.fingerprints.size >= MAX_FINGERPRINTS) return;
@@ -797,6 +821,10 @@ function collectResponseUsage(data, usage) {
       if (usage.fingerprints.size >= MAX_FINGERPRINTS) return;
     }
   }
+}
+function finishResponseUsage(usage) {
+  if (usage.promptTokenCount === null) usage.cachedTokenCount = null;
+  return usage;
 }
 
 // src/server/sse.ts
@@ -867,7 +895,13 @@ function createStreamState() {
     sawCandidate: false,
     usable: false,
     terminal: false,
-    usage: { promptTokenCount: null, thoughtsTokenCount: null, fingerprints: /* @__PURE__ */ new Set() }
+    usage: {
+      promptTokenCount: null,
+      cachedTokenCount: null,
+      candidatesTokenCount: null,
+      thoughtsTokenCount: null,
+      fingerprints: /* @__PURE__ */ new Set()
+    }
   };
 }
 
@@ -911,7 +945,7 @@ async function transferStream(upstream, response, signal) {
   signal.throwIfAborted();
   finishGoogleStream(state);
   response.end();
-  return state.usage;
+  return finishResponseUsage(state.usage);
 }
 async function transferJson(upstream, response) {
   const raw = await readLimitedText(upstream.body);
@@ -924,8 +958,17 @@ async function transferJson(upstream, response) {
   const content = isObject(first) ? first.content ?? first.output : null;
   const parts = isObject(content) && Array.isArray(content.parts) ? content.parts : [];
   const text = parts.filter(isObject).filter((part) => !part.thought).map((part) => typeof part.text === "string" ? part.text : "").join("\n\n");
+  const usage = finishResponseUsage(state.usage);
+  if (usage.promptTokenCount !== null) {
+    response.setHeader("X-AGT-Usage", JSON.stringify({
+      promptTokens: usage.promptTokenCount,
+      cachedTokens: usage.cachedTokenCount ?? 0,
+      thoughtsTokens: usage.thoughtsTokenCount,
+      candidatesTokens: usage.candidatesTokenCount
+    }));
+  }
   response.status(200).json({ choices: [{ message: { content: text } }], responseContent: content });
-  return state.usage;
+  return usage;
 }
 
 // src/server/generate.ts
@@ -939,6 +982,14 @@ function downgrade(plan) {
   if (!replacement) return false;
   generation.thinkingConfig = replacement;
   return true;
+}
+function formatRequestBody(body) {
+  return inspect(body, {
+    depth: null,
+    maxArrayLength: null,
+    maxStringLength: null,
+    colors: Boolean(process.stdout?.isTTY)
+  });
 }
 function reportFailure(response, error, attempts, downgrades, signatureFallbacks, envelopeFallbacks) {
   if (response.destroyed || response.writableEnded) return;
@@ -960,7 +1011,7 @@ async function generate(plan, host, controls, response, signal, retryBaseMs = 1e
     let upstream = null;
     attempts++;
     try {
-      if (controls.logRequestBody) console.debug("[AGT] Google request:", plan.body);
+      if (controls.logRequestBody) console.log("[AGT] Google request:", formatRequestBody(plan.body));
       upstream = await host.fetch(plan.url, {
         method: "POST",
         headers: plan.headers,
@@ -1029,7 +1080,9 @@ function emptyStats() {
     sentUnknown: false,
     skippedUnknown: false,
     promptTokenCount: null,
-    thoughtsTokenCount: null
+    thoughtsTokenCount: null,
+    cachedTokenCount: null,
+    candidatesTokenCount: null
   };
 }
 function withoutReplay(stats) {
@@ -1068,8 +1121,14 @@ function createSignatureStats(maxRecords = 512, maxUsers = 32) {
     };
     function complete(usage, stripped) {
       if (!root) return;
-      const { promptTokenCount, thoughtsTokenCount, fingerprints } = usage;
-      const latest = { ...stripped ? withoutReplay(stats) : stats, promptTokenCount, thoughtsTokenCount };
+      const { promptTokenCount, cachedTokenCount, candidatesTokenCount, thoughtsTokenCount, fingerprints } = usage;
+      const latest = {
+        ...stripped ? withoutReplay(stats) : stats,
+        promptTokenCount,
+        thoughtsTokenCount,
+        cachedTokenCount,
+        candidatesTokenCount
+      };
       const current = users.get(root)?.records ?? /* @__PURE__ */ new Map();
       for (const key of [...accessed].reverse()) {
         const hit = current.get(key);
@@ -1092,6 +1151,7 @@ var CONTROL_KEYS = /* @__PURE__ */ new Set([
   "exclusions",
   "maxRetries",
   "signatureReplayDepth",
+  "signatureReplayMode",
   "logRequestBody",
   "safetyBaseOff",
   "safetyJailbreakOff",
@@ -1104,7 +1164,7 @@ function validLog(value) {
   return isObject(value) && Object.keys(value).every((key) => LOG_KEYS.has(key)) && (value.enabled === void 0 || typeof value.enabled === "boolean") && (value.level === void 0 || LOG_LEVELS.some((level) => level === value.level)) && (value.modules === void 0 || value.modules === "*" || Array.isArray(value.modules) && value.modules.length <= MAX_LOG_MODULES && value.modules.every((item) => typeof item === "string"));
 }
 function validControls(value) {
-  return isObject(value) && Object.keys(value).every((key) => CONTROL_KEYS.has(key)) && (value.forceAllModels === void 0 || typeof value.forceAllModels === "boolean") && (value.logRequestBody === void 0 || typeof value.logRequestBody === "boolean") && (value.safetyBaseOff === void 0 || typeof value.safetyBaseOff === "boolean") && (value.safetyJailbreakOff === void 0 || typeof value.safetyJailbreakOff === "boolean") && (value.disableCivicAnswers === void 0 || typeof value.disableCivicAnswers === "boolean") && (value.disableUpstreamStore === void 0 || typeof value.disableUpstreamStore === "boolean") && (value.signatureReplayDepth === void 0 || validReplayDepth(value.signatureReplayDepth)) && (value.maxRetries === void 0 || value.maxRetries === 0 || value.maxRetries === 1 || value.maxRetries === 2) && (value.exclusions === void 0 || Array.isArray(value.exclusions) && value.exclusions.length <= MAX_EXCLUSIONS && value.exclusions.every((item) => typeof item === "string" && item.length <= MAX_EXCLUSION_LENGTH)) && (value.log === void 0 || validLog(value.log));
+  return isObject(value) && Object.keys(value).every((key) => CONTROL_KEYS.has(key)) && (value.forceAllModels === void 0 || typeof value.forceAllModels === "boolean") && (value.logRequestBody === void 0 || typeof value.logRequestBody === "boolean") && (value.safetyBaseOff === void 0 || typeof value.safetyBaseOff === "boolean") && (value.safetyJailbreakOff === void 0 || typeof value.safetyJailbreakOff === "boolean") && (value.disableCivicAnswers === void 0 || typeof value.disableCivicAnswers === "boolean") && (value.disableUpstreamStore === void 0 || typeof value.disableUpstreamStore === "boolean") && (value.signatureReplayDepth === void 0 || validReplayDepth(value.signatureReplayDepth)) && (value.signatureReplayMode === void 0 || value.signatureReplayMode === "sliding" || value.signatureReplayMode === "chunked") && (value.maxRetries === void 0 || value.maxRetries === 0 || value.maxRetries === 1 || value.maxRetries === 2) && (value.exclusions === void 0 || Array.isArray(value.exclusions) && value.exclusions.length <= MAX_EXCLUSIONS && value.exclusions.every((item) => typeof item === "string" && item.length <= MAX_EXCLUSION_LENGTH)) && (value.log === void 0 || validLog(value.log));
 }
 function requestControls(request, body) {
   const values = request.headersDistinct[CONTROLS_HEADER.toLowerCase()];
@@ -1138,6 +1198,7 @@ function registerRoutes(router, host, active, retryBaseMs = 1e3) {
       ready: Boolean(host),
       controlsHeader: true,
       signatureReplay: true,
+      signatureChunked: true,
       safetyEnvelope: true,
       textSignaturesEnabled: Boolean(host?.getConfigValue("gemini.thoughtSignatures", true, "boolean")),
       signatureStats: stats.latest(directories(request)?.root),
